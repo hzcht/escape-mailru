@@ -21,6 +21,7 @@ import (
 	"mexporter/internal/layout"
 	"mexporter/internal/mailapi"
 	"mexporter/internal/session"
+	"mexporter/internal/util"
 )
 
 func TestParseFlags(t *testing.T) {
@@ -185,7 +186,7 @@ func TestHumanBytes(t *testing.T) {
 		1 << 20: "1.00 MB",
 	}
 	for in, want := range tests {
-		if got := humanBytes(in); got != want {
+		if got := util.HumanBytes(in); got != want {
 			t.Fatalf("humanBytes(%d) = %q, want %q", in, got, want)
 		}
 	}
@@ -268,7 +269,7 @@ func TestAcquireLock(t *testing.T) {
 func TestAcquireLockForceAndStale(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".mexporter.lock")
-	if err := os.WriteFile(path, []byte("pid=1"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("token=old\npid=1\nstarted=x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := acquireLock(dir, false); err == nil {
@@ -280,18 +281,48 @@ func TestAcquireLockForceAndStale(t *testing.T) {
 	}
 	release()
 
-	if err := os.WriteFile(path, []byte("pid=1"), 0o600); err != nil {
+	// Age alone is not evidence that the owner is gone: without -force the
+	// lock must still block, even if its mtime is old.
+	if err := os.WriteFile(path, []byte("token=old\npid=1\nstarted=x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	past := time.Now().Add(-25 * time.Hour)
 	if err := os.Chtimes(path, past, past); err != nil {
 		t.Fatal(err)
 	}
-	release, err = acquireLock(dir, false)
+	if _, err := acquireLock(dir, false); err == nil {
+		t.Fatal("old lock without -force must block")
+	}
+	release, err = acquireLock(dir, true)
 	if err != nil {
-		t.Fatalf("stale lock: %v", err)
+		t.Fatalf("force stale lock: %v", err)
+	}
+
+	// Release must not remove a lock that another process has taken over.
+	if err := os.WriteFile(path, []byte("token=other\npid=2\nstarted=x\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	release()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("foreign lock was removed: %v", err)
+	}
+}
+
+func TestParseLockPID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".mexporter.lock")
+	if err := os.WriteFile(path, []byte("token=abc\npid=4242\nstarted=x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pid, err := parseLockPID(path)
+	if err != nil || pid != 4242 {
+		t.Fatalf("pid = %d, err = %v, want 4242", pid, err)
+	}
+	if err := os.WriteFile(path, []byte("token=abc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseLockPID(path); err == nil {
+		t.Fatal("expected error for lock without pid")
+	}
 }
 
 func writeVerifyJournal(t *testing.T, accountDir, email string, entries []journal.Entry) {
@@ -481,6 +512,46 @@ func TestRunListJSONWithBaseURL(t *testing.T) {
 	}
 }
 
+// A dry-run must not create the output directory, lock, manifest or journal.
+func TestRunDryRunWritesNothing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("limit") == "1" {
+			_, _ = w.Write([]byte(`{"status":"ok","body":{"folders":[{"id":0,"name":"Inbox","messages_total":1}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok","body":{"threads":[],"threads_total":0}}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	sessPath := filepath.Join(dir, "session.json")
+	if err := session.Save(sessPath, session.Session{
+		Email: "user", AccessToken: "t", Cookies: []session.Cookie{{Name: "s", Value: "1", Domain: ".mail.ru"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "mexporter.json")
+	cfg := config.Default()
+	cfg.Email = "user"
+	cfg.OutDir = filepath.Join(dir, "out")
+	cfg.Folders = []string{"0"}
+	cfg.Workers = 1
+	cfg.DelayMS = 1
+	if err := config.Save(cfgPath, cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{
+		"-session", sessPath, "-config", cfgPath, "-base-url", srv.URL + "/api/v1",
+		"-no-tui", "-dry-run", "-json",
+	}
+	if code := run(args); code != exitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out")); !os.IsNotExist(err) {
+		t.Fatalf("dry run created output dir (stat err = %v)", err)
+	}
+}
+
 func TestRunPartialExportFails(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("limit") == "1" {
@@ -526,5 +597,99 @@ func TestRunPartialExportFails(t *testing.T) {
 	}
 	if got := runCase(t, true); got != exitOK {
 		t.Fatalf("allow-partial exit = %d", got)
+	}
+}
+
+func TestParseFlagsOutputAlias(t *testing.T) {
+	fl, err := parseFlags([]string{"-output", "out"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fl.outDir != "out" {
+		t.Fatalf("outDir = %q", fl.outDir)
+	}
+	if _, err := parseFlags([]string{"-out", "a", "-output", "b"}); err == nil {
+		t.Fatal("conflicting aliases must fail")
+	}
+	cfg := config.Default()
+	applyFlags(&cfg, cliFlags{output: "out2"})
+	if cfg.OutDir != "out2" {
+		t.Fatalf("cfg.OutDir = %q", cfg.OutDir)
+	}
+}
+
+func TestCookieHeaderForBase(t *testing.T) {
+	s := session.Session{Cookies: []session.Cookie{
+		{Name: "domain", Value: "d", Domain: ".mail.ru"},
+		{Name: "hostonly", Value: "h"},
+		{Name: "other", Value: "o", Domain: ".example.com"},
+	}}
+	if got := cookieHeaderForBase(s, "https://e.mail.ru/api/v1"); got != "domain=d; hostonly=h" {
+		t.Fatalf("mail host = %q", got)
+	}
+	if got := cookieHeaderForBase(s, "https://api.example.com"); got != "other=o" {
+		t.Fatalf("foreign host = %q", got)
+	}
+	if got := cookieHeaderForBase(s, "%"); got != "domain=d; hostonly=h" {
+		t.Fatalf("invalid URL fallback = %q", got)
+	}
+}
+
+func TestRunVersion(t *testing.T) {
+	out := captureStdout(t, func() {
+		if code := run([]string{"-version"}); code != exitOK {
+			t.Fatalf("exit = %d", code)
+		}
+	})
+	if !strings.Contains(out, "mexporter "+Version) {
+		t.Fatalf("version output = %q", out)
+	}
+}
+
+func TestPrintTreeText(t *testing.T) {
+	out := captureStdout(t, func() { printTree(testNodes()) })
+	if !strings.Contains(out, "MESSAGES") || !strings.Contains(out, "Inbox/child") {
+		t.Fatalf("tree = %q", out)
+	}
+}
+
+func TestEarliestExpiry(t *testing.T) {
+	now := time.Date(2026, time.November, 30, 12, 0, 0, 0, time.Local)
+	s := session.Session{Cookies: []session.Cookie{
+		{Name: "mail", Value: "1", Domain: ".mail.ru", Expires: float64(now.Add(48 * time.Hour).Unix())},
+		{Name: "foreign", Value: "2", Domain: ".example.com", Expires: float64(now.Unix())},
+	}}
+	if got := earliestExpiry(s); got != now.Add(48*time.Hour).Format("2006-01-02") {
+		t.Fatalf("earliest expiry = %q", got)
+	}
+	if got := earliestExpiry(session.Session{}); got != "-" {
+		t.Fatalf("empty expiry = %q", got)
+	}
+}
+
+func TestQuietSuppressesInfoButNotFatal(t *testing.T) {
+	prev := logQuiet
+	defer func() { logQuiet = prev }()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = old }()
+	logQuiet = true
+	logf("hidden info")
+	errorf("visible fatal")
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = old
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(raw)
+	if strings.Contains(out, "hidden info") || !strings.Contains(out, "visible fatal") {
+		t.Fatalf("stderr = %q", out)
 	}
 }

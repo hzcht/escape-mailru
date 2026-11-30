@@ -284,7 +284,9 @@ func captureSession(fl cliFlags, r *bufio.Reader, out io.Writer) (session.Sessio
 		return session.Session{}, fmt.Errorf("%w (%v)", errCaptureUnavailable, err)
 	}
 
-	conn, err := cdp.Dial(context.Background(), wsURL)
+	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	conn, err := cdp.Dial(dctx, wsURL)
+	dcancel()
 	if err != nil {
 		return session.Session{}, fmt.Errorf("%w (%v)", errCaptureUnavailable, err)
 	}
@@ -562,6 +564,11 @@ func (w *targetWatcher) attach(target cdp.PageTarget) {
 	}
 	logf("capture: watching another browser tab")
 	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
 	w.conns = append(w.conns, conn)
 	w.mu.Unlock()
 }

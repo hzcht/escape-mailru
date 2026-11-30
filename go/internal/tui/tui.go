@@ -286,6 +286,9 @@ func runLine(nodes []*layout.Node, preselected []string, in io.Reader) ([]string
 	for {
 		fmt.Print("> ")
 		if !sc.Scan() {
+			if err := sc.Err(); err != nil {
+				return nil, fmt.Errorf("read selection: %w", err)
+			}
 			return nil, ErrCanceled
 		}
 		line := strings.TrimSpace(sc.Text())

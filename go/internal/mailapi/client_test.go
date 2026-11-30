@@ -319,6 +319,22 @@ func TestRetryAfterParsing(t *testing.T) {
 	}
 }
 
+func TestRetryPauseIsCapped(t *testing.T) {
+	if got := retryPause(&RateLimitError{RetryAfter: 999 * time.Hour}, time.Second); got != maxRetryPause {
+		t.Fatalf("capped pause = %s, want %s", got, maxRetryPause)
+	}
+	if got := retryPause(errors.New("boom"), 2*time.Second); got != 2*time.Second {
+		t.Fatalf("backoff pause = %s, want 2s", got)
+	}
+	if got := retryPause(&RateLimitError{RetryAfter: 3 * time.Second}, time.Second); got != 3*time.Second {
+		t.Fatalf("retry-after pause = %s, want 3s", got)
+	}
+	j := jitter(time.Second)
+	if j < 800*time.Millisecond || j > 1200*time.Millisecond {
+		t.Fatalf("jitter(%s) = %s, want within ±20%%", time.Second, j)
+	}
+}
+
 func TestNoRetryPermanent4xx(t *testing.T) {
 	var attempts atomic.Int32
 	client := testServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -448,15 +464,18 @@ func TestLooksLikeEml(t *testing.T) {
 		want bool
 	}{
 		{[]byte("short"), false},
-		{[]byte("Delivered-To: x\r\n" + strings.Repeat("a", 200)), true},
-		{[]byte("Return-path: <x>\r\n" + strings.Repeat("a", 200)), true},
-		{[]byte("From: x\r\n" + strings.Repeat("a", 200)), true},
-		{[]byte("junk\r\nReceived: x\r\n" + strings.Repeat("a", 200)), true},
+		{[]byte("Delivered-To: x\r\n\r\n"), true},
+		{[]byte("Return-Path: <x>\r\nSubject: hi\r\n\r\nbody"), true},
+		{[]byte("From: x\n\nbody"), true},
+		{[]byte("Subject: folded\r\n\tcontinuation\r\n\r\nbody"), true},
+		{[]byte("junk\r\nReceived: x\r\n\r\nbody"), false},
+		{[]byte("No colon here\r\n\r\nbody"), false},
+		{[]byte("From: x\r\nno blank line"), false},
 		{[]byte(strings.Repeat("a", 300)), false},
 	}
 	for _, tt := range tests {
 		if got := LooksLikeEml(tt.data); got != tt.want {
-			t.Fatalf("LooksLikeEml(%q) = %v", tt.data[:20], got)
+			t.Fatalf("LooksLikeEml(%q) = %v, want %v", tt.data, got, tt.want)
 		}
 	}
 }
@@ -465,5 +484,55 @@ func TestAPIErrorString(t *testing.T) {
 	err := &APIError{Status: 500, Body: "bad"}
 	if !strings.Contains(err.Error(), "500") || !strings.Contains(err.Error(), "bad") {
 		t.Fatalf("error = %q", err.Error())
+	}
+}
+
+func TestClassifyEnvelope(t *testing.T) {
+	tests := []struct {
+		status flexString
+		kind   string
+	}{
+		{"", "ok"}, {"ok", "ok"}, {"200", "ok"},
+		{"401", "auth"}, {"403", "auth"},
+		{"429", "rate"}, {"503", "rate"},
+		{"500", "api"}, {"oops", "api"},
+	}
+	for _, tt := range tests {
+		err := classifyEnvelope(tt.status)
+		switch tt.kind {
+		case "ok":
+			if err != nil {
+				t.Fatalf("%q: err = %v", tt.status, err)
+			}
+		case "auth":
+			if !errors.Is(err, ErrAuth) {
+				t.Fatalf("%q: err = %v", tt.status, err)
+			}
+		case "rate":
+			var limited *RateLimitError
+			if !errors.As(err, &limited) {
+				t.Fatalf("%q: err = %v", tt.status, err)
+			}
+		case "api":
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.Status < 400 {
+				t.Fatalf("%q: err = %v", tt.status, err)
+			}
+		}
+	}
+}
+
+func TestJitter(t *testing.T) {
+	if got := jitter(0); got != 0 {
+		t.Fatalf("jitter(0) = %s", got)
+	}
+	if got := jitter(time.Nanosecond); got != time.Nanosecond {
+		t.Fatalf("jitter(1ns) = %s", got)
+	}
+	const pause = time.Second
+	for i := 0; i < 20; i++ {
+		if got := jitter(pause); got < 800*time.Millisecond || got > 1200*time.Millisecond {
+			t.Fatalf("jitter(1s) = %s", got)
+		}
 	}
 }

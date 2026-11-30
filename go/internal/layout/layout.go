@@ -27,6 +27,7 @@ type Node struct {
 	Path     string
 	Depth    int
 	Children []*Node
+	parent   *Node
 }
 
 // SanitizeName makes a string safe as a Windows file or directory name.
@@ -86,7 +87,9 @@ func BuildTree(folders []mailapi.Folder) ([]*Node, map[string]*Node) {
 	return roots, byID
 }
 
-// linkNodes attaches children and collects roots. It never recurses.
+// linkNodes attaches children and collects roots. It never recurses. A parent
+// cycle is broken at the edge that would close it, so no folder silently
+// disappears from the tree.
 func linkNodes(folders []mailapi.Folder, byID map[string]*Node) []*Node {
 	var roots []*Node
 	seen := make(map[string]bool, len(folders))
@@ -99,13 +102,24 @@ func linkNodes(folders []mailapi.Folder, byID map[string]*Node) []*Node {
 		seen[id] = true
 		pid := f.Parent.String()
 		parent, hasParent := byID[pid]
-		if hasParent && parent != node && pid != "" && pid != "-1" {
+		if hasParent && parent != node && pid != "" && pid != "-1" && !wouldCycle(node, parent) {
+			node.parent = parent
 			parent.Children = append(parent.Children, node)
 			continue
 		}
 		roots = append(roots, node)
 	}
 	return roots
+}
+
+// wouldCycle reports whether attaching node under parent closes a loop.
+func wouldCycle(node, parent *Node) bool {
+	for p := parent; p != nil; p = p.parent {
+		if p == node {
+			return true
+		}
+	}
+	return false
 }
 
 // assignAll walks the tree with an explicit stack and assigns paths.
@@ -193,6 +207,37 @@ func SafeFilename(dateUnix int64, subject, uidl string) string {
 	}
 	name += "_" + filenameUIDL(uidl)
 	return name + ".eml"
+}
+
+// SafeFilenameLimit is SafeFilename with a byte budget for the file name. It
+// shortens the subject first; the date and the uidl-derived suffix are kept so
+// identity and sort order survive. It returns the unmodified name when even
+// the minimal form does not fit (the caller should report the path error).
+func SafeFilenameLimit(dateUnix int64, subject, uidl string, maxBytes int) string {
+	name := SafeFilename(dateUnix, subject, uidl)
+	if maxBytes <= 0 || len(name) <= maxBytes {
+		return name
+	}
+	date := "no-date"
+	if dateUnix > 0 {
+		date = time.Unix(dateUnix, 0).Format("2006-01-02")
+	}
+	suffix := "_" + filenameUIDL(uidl) + ".eml"
+	if len(date)+len(suffix) > maxBytes {
+		return name
+	}
+	subj := SanitizeName(subject, 50)
+	if subj == "_" {
+		subj = ""
+	}
+	for subj != "" && len(date)+1+len(subj)+len(suffix) > maxBytes {
+		runes := []rune(subj)
+		subj = string(runes[:len(runes)-1])
+	}
+	if subj == "" {
+		return date + suffix
+	}
+	return date + "_" + subj + suffix
 }
 
 // filenameUIDL keeps safe short uids readable and replaces unsafe or long ones

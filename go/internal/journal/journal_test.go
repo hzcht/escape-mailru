@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -371,5 +372,113 @@ func TestVerifyIssueLimit(t *testing.T) {
 	}
 	if rep.Missing != verifyIssueLimit+5 || len(rep.Issues) != verifyIssueLimit || !rep.Truncated {
 		t.Fatalf("report = %+v", rep)
+	}
+}
+
+func TestRepairJSONLTail(t *testing.T) {
+	const good = `{"id":"m1","status":"downloaded"}`
+	tests := []struct {
+		name    string
+		content string
+		create  bool
+		want    string
+	}{
+		{name: "missing file", want: ""},
+		{name: "empty file", create: true, want: ""},
+		{name: "terminated", create: true, content: good + "\n", want: good + "\n"},
+		{name: "complete without newline", create: true, content: good, want: good + "\n"},
+		{name: "torn after complete line", create: true, content: good + "\n{\"id\":\"m2\"", want: good + "\n"},
+		{name: "torn single line", create: true, content: `{"id":"m1"`, want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), jsonlName)
+			if tt.create {
+				if err := os.WriteFile(path, []byte(tt.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := repairJSONLTail(path); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if string(raw) != tt.want {
+				t.Fatalf("jsonl = %q, want %q", raw, tt.want)
+			}
+		})
+	}
+}
+
+func TestOpenRepairsTornTailBeforeAppend(t *testing.T) {
+	dir := t.TempDir()
+	const good = `{"id":"m1","status":"downloaded"}`
+	if err := os.WriteFile(filepath.Join(dir, jsonlName), []byte(good+"\n"+`{"id":"m2"`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	j, err := Open(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := j.Stats(); got.Total != 1 {
+		t.Fatalf("stats before repair = %+v", got)
+	}
+	if err := j.Record(context.Background(), Entry{MessageID: "m3", Status: StatusDownloaded}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, jsonlName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != 2 || lines[0] != good || !strings.Contains(lines[1], `"id":"m3"`) {
+		t.Fatalf("repaired jsonl = %q", raw)
+	}
+}
+
+func TestCloseIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Record(context.Background(), Entry{MessageID: "m1", Status: StatusDownloaded}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	if err := j.Record(context.Background(), Entry{MessageID: "m2", Status: StatusDownloaded}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("record after close = %v, want ErrClosed", err)
+	}
+}
+
+func TestRecordOnReadOnlyJournal(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Record(context.Background(), Entry{MessageID: "m1", Status: StatusDownloaded}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := OpenReadOnly(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if err := ro.Record(context.Background(), Entry{MessageID: "m2", Status: StatusDownloaded}); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("record = %v, want ErrReadOnly", err)
 	}
 }

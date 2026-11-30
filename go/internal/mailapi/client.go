@@ -1,11 +1,13 @@
 package mailapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -23,6 +25,8 @@ const (
 	threadTimeout    = 90 * time.Second
 	downloadTimeout  = 10 * time.Minute
 	probeTimeout     = 10 * time.Second
+	maxRetryPause    = 5 * time.Minute
+	maxDownloadTotal = 30 * time.Minute
 	maxJSONBytes     = 32 << 20
 	maxMessageBytes  = 128 << 20
 	maxUIBytes       = 8 << 20
@@ -158,7 +162,8 @@ func (c *Client) getBytes(ctx context.Context, path string, params url.Values, t
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.buildURL(path, params), nil)
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		// Do not wrap err: it can contain the full URL including the token.
+		return nil, errors.New("build request failed")
 	}
 	req.Header.Set("Cookie", c.cookies)
 	req.Header.Set("User-Agent", c.userAgent)
@@ -172,6 +177,9 @@ func (c *Client) getBytes(ctx context.Context, path string, params url.Values, t
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyBytes))
+		// Drain a little more so the connection can be reused; never block on
+		// an unbounded error body.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		return nil, classifyHTTP(resp.StatusCode, string(body), retryAfter(resp))
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
@@ -328,17 +336,27 @@ func (c *Client) retry(ctx context.Context, fn func() error) error {
 		if attempt == maxRetries {
 			break
 		}
-		pause := backoff
-		var limited *RateLimitError
-		if errors.As(err, &limited) && limited.RetryAfter > 0 {
-			pause = limited.RetryAfter
-		}
-		if err := sleepCtx(ctx, pause); err != nil {
+		if err := sleepCtx(ctx, jitter(retryPause(err, backoff))); err != nil {
 			return err
 		}
 		backoff *= retryFactor
 	}
 	return last
+}
+
+// retryPause chooses the delay before the next attempt: the server-supplied
+// Retry-After wins, but both it and the exponential backoff are capped so a
+// hostile or broken server cannot stall the run for hours.
+func retryPause(err error, backoff time.Duration) time.Duration {
+	pause := backoff
+	var limited *RateLimitError
+	if errors.As(err, &limited) && limited.RetryAfter > 0 {
+		pause = limited.RetryAfter
+	}
+	if pause > maxRetryPause {
+		pause = maxRetryPause
+	}
+	return pause
 }
 
 func terminalError(err error) bool {
@@ -350,6 +368,19 @@ func terminalError(err error) bool {
 		return apiErr.Status >= 400 && apiErr.Status < 500 && apiErr.Status != http.StatusRequestTimeout && apiErr.Status != http.StatusTooManyRequests
 	}
 	return false
+}
+
+// jitter spreads a retry pause by +/-20% so parallel workers do not retry in
+// lockstep.
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	delta := int64(d) / 5
+	if delta <= 0 {
+		return d
+	}
+	return d - time.Duration(delta) + time.Duration(rand.Int64N(delta*2+1))
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -576,6 +607,8 @@ func (c *Client) ThreadMessages(ctx context.Context, threadID string) ([]Message
 //
 // REQ-EXPORT-002: the response is returned byte-for-byte; no transcoding.
 func (c *Client) DownloadRaw(ctx context.Context, messageID, folderID string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, maxDownloadTotal)
+	defer cancel()
 	params := url.Values{
 		"id":        {messageID},
 		"folder_id": {folderID},
@@ -603,20 +636,55 @@ func (c *Client) DownloadRaw(ctx context.Context, messageID, folderID string) ([
 	return data, nil
 }
 
-// LooksLikeEml performs a cheap header sanity check on downloaded bytes.
+// LooksLikeEml checks that the payload starts with a plausible RFC 5322
+// header block (one or more `Name: value` lines followed by a blank line).
+// It deliberately does not require a particular header or a minimum size:
+// valid short messages exist.
 func LooksLikeEml(data []byte) bool {
-	if len(data) < 100 {
+	if len(data) == 0 {
 		return false
 	}
 	head := data
-	if len(head) > 8192 {
-		head = head[:8192]
+	if len(head) > 16<<10 {
+		head = head[:16<<10]
 	}
-	s := string(head)
-	for _, prefix := range []string{"Delivered-To:", "Return-path:", "Return-Path:", "Received:", "From:"} {
-		if strings.HasPrefix(s, prefix) {
-			return true
+	sep := bytes.Index(head, []byte("\r\n\r\n"))
+	if sep < 0 {
+		sep = bytes.Index(head, []byte("\n\n"))
+	}
+	if sep <= 0 {
+		return false
+	}
+	lines := bytes.Split(head[:sep], []byte("\n"))
+	headers := 0
+	for i, line := range lines {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(line) == 0 {
+			continue
+		}
+		if line[0] == ' ' || line[0] == '\t' {
+			if i == 0 {
+				return false
+			}
+			continue // folded continuation
+		}
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 || !validHeaderName(line[:colon]) {
+			return false
+		}
+		headers++
+	}
+	return headers > 0
+}
+
+func validHeaderName(name []byte) bool {
+	for _, c := range name {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
 		}
 	}
-	return strings.Contains(s, "\nReceived:") || strings.Contains(s, "\nMessage-ID:") || strings.Contains(s, "\nSubject:")
+	return len(name) > 0
 }

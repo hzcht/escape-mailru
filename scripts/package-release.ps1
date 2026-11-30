@@ -53,7 +53,7 @@ function Build-Go([string]$goos, [string]$goarch, [string]$out) {
     $env:CGO_ENABLED = '0'
     Push-Location $goDir
     try {
-        go build -trimpath -ldflags '-s -w' -o $out ./cmd/mexporter
+        go build -trimpath -ldflags "-s -w -X=main.Version=$Version" -o $out ./cmd/mexporter
         if ($LASTEXITCODE -ne 0) { throw "go build failed for $goos/$goarch (exit $LASTEXITCODE)" }
     }
     finally {

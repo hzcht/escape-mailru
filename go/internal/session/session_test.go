@@ -89,6 +89,27 @@ func TestCookieHeaderVKDomains(t *testing.T) {
 	}
 }
 
+// CookieHeaderForHost must not send cookies to a host that does not own them:
+// domain cookies follow RFC 6265 matching, host-only cookies only go to known
+// mail hosts, and malformed values never reach the header.
+func TestCookieHeaderForHost(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s := Session{Cookies: []Cookie{
+		{Name: "mail", Value: "1", Domain: ".mail.ru"},
+		{Name: "host", Value: "2", Domain: ""},
+		{Name: "evil", Value: "3", Domain: "evil.example"},
+		{Name: "bad", Value: "4\r\nX-Injected: yes", Domain: ".mail.ru"},
+	}}
+	got := s.CookieHeaderForHost(now, "e.mail.ru")
+	if want := "mail=1; host=2"; got != want {
+		t.Fatalf("mail host header = %q, want %q", got, want)
+	}
+	got = s.CookieHeaderForHost(now, "attacker.example")
+	if got != "" {
+		t.Fatalf("foreign host header = %q, want empty", got)
+	}
+}
+
 func TestValidateRequiresUsableCookies(t *testing.T) {
 	now := time.Now()
 	s := Session{
@@ -227,5 +248,41 @@ func TestSaveRenameError(t *testing.T) {
 	}
 	if err := Save(dst, validSession()); err == nil {
 		t.Fatal("expected rename error")
+	}
+}
+
+func TestCookieHeaderForHostMatching(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s := Session{Cookies: []Cookie{
+		{Name: "domain", Value: "d", Domain: ".mail.ru"},
+		{Name: "child", Value: "c", Domain: "e.mail.ru"},
+		{Name: "hostonly", Value: "h"},
+		{Name: "other", Value: "o", Domain: ".example.com"},
+		{Name: "invalid", Value: "bad\nvalue", Domain: ".mail.ru"},
+	}}
+	want := "domain=d; child=c; hostonly=h"
+	if got := s.CookieHeaderForHost(now, "e.mail.ru"); got != want {
+		t.Fatalf("mail host = %q, want %q", got, want)
+	}
+	if got := s.CookieHeaderForHost(now, "E.MAIL.RU."); got != want {
+		t.Fatalf("normalized host = %q, want %q", got, want)
+	}
+	if got := s.CookieHeaderForHost(now, "api.example.com"); got != "other=o" {
+		t.Fatalf("domain-owned host = %q, want other=o", got)
+	}
+	if got := s.CookieHeaderForHost(now, "api.other.com"); got != "" {
+		t.Fatalf("foreign host received cookies: %q", got)
+	}
+	if !cookieMatchesHost(".mail.ru", "sub.mail.ru") || !cookieMatchesHost("mail.ru", "mail.ru") {
+		t.Fatal("matching domain rejected")
+	}
+	if cookieMatchesHost("mail.ru", "evilmail.ru") || cookieMatchesHost("mail.ru", "mail.ru.evil.com") {
+		t.Fatal("unrelated domain accepted")
+	}
+	if cookieMatchesHost("", "api.example.com") {
+		t.Fatal("host-only cookie leaked to a foreign host")
+	}
+	if validCookie(Cookie{Name: "bad name", Value: "x"}) {
+		t.Fatal("invalid cookie name accepted")
 	}
 }

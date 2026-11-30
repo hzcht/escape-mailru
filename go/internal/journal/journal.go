@@ -6,12 +6,14 @@ package journal
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,12 +30,20 @@ const (
 )
 
 const (
-	snapshotEvery = 2000
-	flushSize     = 64 * 1024
-	snapshotName  = "export-log.json"
-	jsonlName     = "export-log.jsonl"
-	closeTimeout  = 5 * time.Second
+	snapshotEvery  = 2000
+	snapshotPeriod = 30 * time.Second
+	flushSize      = 64 * 1024
+	snapshotName   = "export-log.json"
+	jsonlName      = "export-log.jsonl"
+	closeTimeout   = 5 * time.Second
+	tailChunkSize  = 64 * 1024
 )
+
+// ErrReadOnly is returned when a journal opened with OpenReadOnly is modified.
+var ErrReadOnly = errors.New("journal is read-only")
+
+// ErrClosed is returned when a closed journal is modified.
+var ErrClosed = errors.New("journal is closed")
 
 // Entry is one message record.
 type Entry struct {
@@ -72,14 +82,19 @@ type Stats struct {
 
 // Journal owns the append-only log and the in-memory index.
 type Journal struct {
-	mu      sync.Mutex // Protected by mu.
-	dir     string
-	email   string
-	started time.Time
-	entries map[string]*Entry
-	jsonl   *os.File
-	writer  *bufio.Writer
-	unsaved int
+	mu       sync.Mutex // Protects the fields below.
+	dir      string
+	email    string
+	started  time.Time
+	entries  map[string]*Entry
+	jsonl    *os.File
+	writer   *bufio.Writer
+	unsaved  int
+	lastSnap time.Time
+	closed   bool
+
+	saveMu  sync.Mutex // Serializes snapshot writers.
+	closeMu sync.Mutex // Makes Close idempotent.
 }
 
 // Open loads an existing journal and opens the JSONL for appending.
@@ -91,12 +106,17 @@ func Open(dir, email string) (*Journal, error) {
 	if err := j.load(); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, jsonlName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	jsonlPath := filepath.Join(dir, jsonlName)
+	if err := repairJSONLTail(jsonlPath); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(jsonlPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("REQ-EXPORT-003: open jsonl: %w", err)
 	}
 	j.jsonl = f
 	j.writer = bufio.NewWriterSize(f, flushSize)
+	j.lastSnap = time.Now()
 	return j, nil
 }
 
@@ -106,7 +126,74 @@ func OpenReadOnly(dir, email string) (*Journal, error) {
 	if err := j.load(); err != nil {
 		return nil, err
 	}
+	j.lastSnap = time.Now()
 	return j, nil
+}
+
+// repairJSONLTail makes sure the append-only log ends with a newline. A crash
+// during Record can leave a partial last line; appending the next entry to it
+// would glue two records together and lose both.
+func repairJSONLTail(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("REQ-EXPORT-003: open jsonl for repair: %w", err)
+	}
+	defer f.Close() // NOERR: read/write close.
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("REQ-EXPORT-003: stat jsonl: %w", err)
+	}
+	size := info.Size()
+	if size == 0 {
+		return nil
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, size-1); err != nil {
+		return fmt.Errorf("REQ-EXPORT-003: read jsonl tail: %w", err)
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+
+	// Walk backwards to the start of the unterminated line.
+	var lineStart int64
+	for pos := size; pos > 0; {
+		n := int64(tailChunkSize)
+		if pos < n {
+			n = pos
+		}
+		start := pos - n
+		buf := make([]byte, n)
+		if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("REQ-EXPORT-003: scan jsonl tail: %w", err)
+		}
+		if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
+			lineStart = start + int64(i) + 1
+			break
+		}
+		pos = start
+	}
+
+	line := make([]byte, size-lineStart)
+	if _, err := f.ReadAt(line, lineStart); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("REQ-EXPORT-003: read jsonl line: %w", err)
+	}
+	var e Entry
+	if len(line) > 0 && json.Unmarshal(line, &e) == nil && e.MessageID != "" {
+		// The record is complete, only the newline is missing.
+		if _, err := f.WriteAt([]byte{'\n'}, size); err != nil {
+			return fmt.Errorf("REQ-EXPORT-003: terminate jsonl: %w", err)
+		}
+		return f.Sync()
+	}
+	if err := f.Truncate(lineStart); err != nil {
+		return fmt.Errorf("REQ-EXPORT-003: truncate torn jsonl: %w", err)
+	}
+	return f.Sync()
 }
 
 // load restores the snapshot first, then replays JSONL over it. JSONL is the
@@ -188,39 +275,66 @@ func (j *Journal) Status(messageID string) (Entry, bool) {
 	return *e, true
 }
 
-// Record stores an entry and appends it to the log.
+// Record stores an entry and appends it to the log. The JSONL line is written
+// and synced before the in-memory index is updated, so a failed write cannot
+// leave a false "downloaded" entry behind.
 func (j *Journal) Record(ctx context.Context, e Entry) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	e.UpdatedAt = time.Now().Format(time.RFC3339)
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	cp := e
-	j.entries[e.MessageID] = &cp
 	line, err := json.Marshal(&e)
 	if err != nil {
 		return fmt.Errorf("REQ-EXPORT-003: encode entry: %w", err)
 	}
+
+	j.mu.Lock()
+	if j.closed {
+		j.mu.Unlock()
+		return ErrClosed
+	}
+	if j.writer == nil {
+		j.mu.Unlock()
+		return ErrReadOnly
+	}
 	if _, err := j.writer.Write(append(line, '\n')); err != nil {
+		j.mu.Unlock()
 		return fmt.Errorf("REQ-EXPORT-003: append jsonl: %w", err)
 	}
 	if err := j.writer.Flush(); err != nil {
+		j.mu.Unlock()
 		return fmt.Errorf("REQ-EXPORT-003: flush jsonl: %w", err)
 	}
+	if err := j.jsonl.Sync(); err != nil {
+		j.mu.Unlock()
+		return fmt.Errorf("REQ-EXPORT-003: sync jsonl: %w", err)
+	}
+	cp := e
+	j.entries[e.MessageID] = &cp
 	j.unsaved++
-	if j.unsaved >= snapshotEvery {
+	needSave := j.unsaved >= snapshotEvery || time.Since(j.lastSnap) >= snapshotPeriod
+	if needSave {
 		j.unsaved = 0
-		return j.saveLocked(ctx)
+		j.lastSnap = time.Now()
+	}
+	j.mu.Unlock()
+
+	if needSave {
+		return j.save(ctx)
 	}
 	return nil
 }
 
-// saveLocked writes a snapshot; the caller holds mu.
-func (j *Journal) saveLocked(ctx context.Context) error {
+// save writes a snapshot without holding the index lock while serializing or
+// writing the whole map.
+func (j *Journal) save(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	j.saveMu.Lock()
+	defer j.saveMu.Unlock()
+
+	j.mu.Lock()
 	snap := Snapshot{
 		Version:   1,
 		Email:     j.email,
@@ -231,6 +345,8 @@ func (j *Journal) saveLocked(ctx context.Context) error {
 	for _, e := range j.entries {
 		snap.Entries = append(snap.Entries, *e)
 	}
+	j.mu.Unlock()
+
 	sort.Slice(snap.Entries, func(a, b int) bool {
 		return snap.Entries[a].MessageID < snap.Entries[b].MessageID
 	})
@@ -251,22 +367,56 @@ func (j *Journal) saveLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("REQ-EXPORT-003: encode snapshot: %w", err)
 	}
-	tmp := filepath.Join(j.dir, snapshotName+".tmp")
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	return writeFileSync(filepath.Join(j.dir, snapshotName), raw)
+}
+
+// writeFileSync atomically replaces path and syncs both the file and its
+// directory, so a crash cannot leave a half-written snapshot.
+func writeFileSync(path string, raw []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
 		return fmt.Errorf("REQ-EXPORT-003: write snapshot: %w", err)
 	}
-	if err := os.Rename(tmp, filepath.Join(j.dir, snapshotName)); err != nil {
+	if _, err := f.Write(raw); err != nil {
+		f.Close() // NOERR: already failing.
+		return fmt.Errorf("REQ-EXPORT-003: write snapshot: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close() // NOERR: already failing.
+		return fmt.Errorf("REQ-EXPORT-003: sync snapshot: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("REQ-EXPORT-003: close snapshot: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("REQ-EXPORT-003: replace snapshot: %w", err)
 	}
+	syncDir(filepath.Dir(path))
 	return nil
+}
+
+// syncDir is best-effort: directory fsync is not supported everywhere.
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	defer d.Close() // NOERR: read-only close.
+	_ = d.Sync()
 }
 
 // Save writes a full snapshot.
 func (j *Journal) Save(ctx context.Context) error {
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	if j.closed {
+		j.mu.Unlock()
+		return ErrClosed
+	}
 	j.unsaved = 0
-	return j.saveLocked(ctx)
+	j.lastSnap = time.Now()
+	j.mu.Unlock()
+	return j.save(ctx)
 }
 
 // Stats recomputes totals from the in-memory index.
@@ -305,24 +455,24 @@ func (j *Journal) Entries() []Entry {
 
 // VerifyIssue describes one downloaded entry that does not match its file.
 type VerifyIssue struct {
-	MessageID string
-	Dest      string
-	Kind      string
-	Detail    string
+	MessageID string `json:"message_id"`
+	Dest      string `json:"dest"`
+	Kind      string `json:"kind"`
+	Detail    string `json:"detail"`
 }
 
 // VerifyReport summarizes an offline check of downloaded journal entries.
 type VerifyReport struct {
-	Total        int
-	OK           int
-	Missing      int
-	SizeMismatch int
-	HashMismatch int
-	NoHash       int
-	Unsafe       int
-	Unreadable   int
-	Issues       []VerifyIssue
-	Truncated    bool
+	Total        int           `json:"total"`
+	OK           int           `json:"ok"`
+	Missing      int           `json:"missing"`
+	SizeMismatch int           `json:"size_mismatch"`
+	HashMismatch int           `json:"hash_mismatch"`
+	NoHash       int           `json:"no_hash"`
+	Unsafe       int           `json:"unsafe"`
+	Unreadable   int           `json:"unreadable"`
+	Issues       []VerifyIssue `json:"issues"`
+	Truncated    bool          `json:"truncated"`
 }
 
 const verifyIssueLimit = 100
@@ -425,15 +575,27 @@ func (j *Journal) Verify(accountDir string, full bool) (VerifyReport, error) {
 }
 
 // Close writes the final snapshot, then flushes and closes the log.
-// It always releases the file even when the snapshot fails.
+// It is idempotent and always releases the file even when the snapshot fails.
 func (j *Journal) Close() error {
-	if j.jsonl == nil {
+	j.closeMu.Lock()
+	defer j.closeMu.Unlock()
+
+	j.mu.Lock()
+	if j.closed {
+		j.mu.Unlock()
 		return nil
 	}
+	j.closed = true
+	hasWriter := j.writer != nil
+	j.mu.Unlock()
+	if !hasWriter {
+		return nil
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 	defer cancel()
 	var errs []error
-	if err := j.Save(ctx); err != nil {
+	if err := j.save(ctx); err != nil {
 		errs = append(errs, err)
 	}
 	j.mu.Lock()
@@ -444,6 +606,9 @@ func (j *Journal) Close() error {
 		}
 	}
 	if j.jsonl != nil {
+		if err := j.jsonl.Sync(); err != nil {
+			errs = append(errs, fmt.Errorf("REQ-EXPORT-003: final sync: %w", err))
+		}
 		if err := j.jsonl.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("REQ-EXPORT-003: close jsonl: %w", err))
 		}

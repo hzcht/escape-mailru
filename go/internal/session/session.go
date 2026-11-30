@@ -6,6 +6,7 @@ package session
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,20 +113,54 @@ func Save(path string, s Session) error {
 	return nil
 }
 
-// CookieHeader renders the Cookie request header at the given time.
+// CookieHeader renders the Cookie request header at the given time. It keeps
+// host-only cookies: callers that know the target host must use
+// CookieHeaderForHost instead.
 func (s Session) CookieHeader(now time.Time) string {
+	return s.cookieHeader(now, "")
+}
+
+// CookieHeaderForHost renders cookies that may be sent to host. Domain cookies
+// must match the host, and host-only cookies (empty Domain) are sent only to
+// known mail hosts; this prevents a custom -base-url from receiving them.
+func (s Session) CookieHeaderForHost(now time.Time, host string) string {
+	return s.cookieHeader(now, strings.ToLower(strings.TrimSuffix(host, ".")))
+}
+
+func (s Session) cookieHeader(now time.Time, host string) string {
 	unix := float64(now.Unix())
 	parts := make([]string, 0, len(s.Cookies))
 	for _, c := range s.Cookies {
-		if !AcceptsDomain(c.Domain) {
+		if !validCookie(c) {
 			continue
 		}
 		if c.Expires > 0 && c.Expires < unix {
 			continue
 		}
+		if host != "" && !cookieMatchesHost(c.Domain, host) {
+			continue
+		}
+		if host == "" && !AcceptsDomain(c.Domain) {
+			continue
+		}
 		parts = append(parts, c.Name+"="+c.Value)
 	}
 	return strings.Join(parts, "; ")
+}
+
+// cookieMatchesHost applies RFC 6265 domain matching, with an extra guard for
+// host-only cookies so they never leak to an arbitrary base URL.
+func cookieMatchesHost(domain, host string) bool {
+	d := strings.ToLower(strings.TrimPrefix(domain, "."))
+	if d == "" {
+		return AcceptsDomain(host)
+	}
+	return host == d || strings.HasSuffix(host, "."+d)
+}
+
+// validCookie rejects names and values that would corrupt the Cookie header.
+func validCookie(c Cookie) bool {
+	return (&http.Cookie{Name: c.Name, Value: c.Value}).Valid() == nil
 }
 
 // ExpiryWarning reports cookies from mail domains that expire within seven

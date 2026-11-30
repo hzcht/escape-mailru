@@ -123,6 +123,17 @@ func TestRunDownloadsAndResumes(t *testing.T) {
 	if sum.Found != 2 || sum.Skipped != 2 || sum.Downloaded != 0 {
 		t.Fatalf("resume summary = %+v", sum)
 	}
+
+	// -redownload / IgnoreJournal must fetch everything again without
+	// deleting or resetting the journal.
+	s3 := New(f, j, Options{AccountDir: account, Workers: 2, PageSize: 2, IgnoreJournal: true})
+	sum, err = s3.Run(context.Background(), nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Found != 2 || sum.Skipped != 0 || sum.Downloaded != 2 {
+		t.Fatalf("redownload summary = %+v", sum)
+	}
 }
 
 func TestRunDryRun(t *testing.T) {
@@ -142,6 +153,18 @@ func TestRunDryRun(t *testing.T) {
 	}
 	if files, _ := filepath.Glob(filepath.Join(account, "Inbox", "*.eml")); len(files) != 0 {
 		t.Fatalf("dry run wrote %d files", len(files))
+	}
+	// Dry-run must not create folders, manifests or journal files either:
+	// the only entry allowed under the account dir is the journal dir this
+	// test itself opened.
+	entries, err := os.ReadDir(account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "journal" {
+			t.Fatalf("dry run created %q", e.Name())
+		}
 	}
 }
 
@@ -320,13 +343,13 @@ func TestRecordFailureThroughRun(t *testing.T) {
 	f.downloadErr["m2"] = context.Canceled
 	s := New(f, j, Options{AccountDir: account, Workers: 1, PageSize: 2})
 	sum, err := s.Run(context.Background(), []*layout.Node{node("0", "Inbox", 2)})
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
-	if sum.Failed != 2 || sum.Downloaded != 0 {
+	if sum.Failed != 0 || sum.Downloaded != 0 {
 		t.Fatalf("summary = %+v", sum)
 	}
-	if got := j.Stats(); got.Failed != 2 {
+	if got := j.Stats(); got.Failed != 0 {
 		t.Fatalf("journal = %+v", got)
 	}
 }
@@ -344,9 +367,14 @@ func TestFetchReturnsRateLimit(t *testing.T) {
 func TestDownloadJobWriteError(t *testing.T) {
 	f := newFake()
 	f.data["m1"] = []byte(validEml)
-	s := New(f, nil, Options{AccountDir: t.TempDir()})
+	account := t.TempDir()
+	blocker := filepath.Join(account, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(f, nil, Options{AccountDir: blocker})
 	rel, size, sum, err := s.downloadJob(context.Background(), job{messageID: "m1", folderPath: "missing"})
-	if err == nil || size != 0 || sum != "" || rel != "missing/no-date_m1.eml" {
+	if err == nil || size != 0 || sum != "" || rel != "" {
 		t.Fatalf("rel=%q size=%d sum=%q err=%v", rel, size, sum, err)
 	}
 }
@@ -359,12 +387,8 @@ func TestWriteFileAtomicMissingDir(t *testing.T) {
 }
 
 func TestProgressLoop(t *testing.T) {
-	old := progressInterval
-	progressInterval = 5 * time.Millisecond
-	defer func() { progressInterval = old }()
-
 	var buf bytes.Buffer
-	s := New(newFake(), nil, Options{Progress: &buf})
+	s := New(newFake(), nil, Options{Progress: &buf, ProgressInterval: 5 * time.Millisecond})
 	s.downloaded.Store(3)
 	s.failed.Store(1)
 	s.skipped.Store(2)
@@ -415,5 +439,34 @@ func TestRunCanceledContext(t *testing.T) {
 	_, err = New(twoMessages(), j, Options{AccountDir: account}).Run(ctx, []*layout.Node{node("0", "Inbox", 2)})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPauseRateLimitIsBoundedAndCancelable(t *testing.T) {
+	s := New(newFake(), nil, Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.pauseRateLimit(ctx, time.Hour)
+	wait := time.Until(s.rateUntil)
+	if wait < 4*time.Minute || wait > 5*time.Minute {
+		t.Fatalf("pause = %s, want at most 5m", wait)
+	}
+}
+
+func TestRecordReportsJournalError(t *testing.T) {
+	j, err := journal.Open(t.TempDir(), "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := New(newFake(), j, Options{})
+	jctx := context.Background()
+	if err := s.recordSuccess(jctx, job{messageID: "m1"}, "m1.eml", 1, "sum"); !errors.Is(err, journal.ErrClosed) {
+		t.Fatalf("recordSuccess err = %v", err)
+	}
+	if err := s.recordFailure(jctx, job{messageID: "m2"}, "m2.eml", errors.New("boom")); !errors.Is(err, journal.ErrClosed) {
+		t.Fatalf("recordFailure err = %v", err)
 	}
 }

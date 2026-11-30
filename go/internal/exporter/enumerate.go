@@ -93,6 +93,9 @@ func (s *Service) enumerateFolder(ctx context.Context, node *layout.Node, emit f
 			break
 		}
 		offset += len(body.Threads)
+		if body.ThreadsTotal > 0 && offset >= body.ThreadsTotal {
+			break
+		}
 		if offset > maxEnumerationOffset {
 			stats.Truncated = true
 			s.logf("folder %q: reached the enumeration offset limit at %d", node.Path, offset)

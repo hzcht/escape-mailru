@@ -4,17 +4,19 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -27,7 +29,11 @@ import (
 	"mexporter/internal/mailapi"
 	"mexporter/internal/session"
 	"mexporter/internal/tui"
+	"mexporter/internal/util"
 )
+
+// Version is set at build time via -ldflags.
+var Version = "dev"
 
 type cliFlags struct {
 	sessionPath    string
@@ -41,6 +47,7 @@ type cliFlags struct {
 	listOnly       bool
 	dryRun         bool
 	verbose        bool
+	quiet          bool
 	noTUI          bool
 	initSession    bool
 	refreshSession bool
@@ -51,6 +58,9 @@ type cliFlags struct {
 	jsonOut        bool
 	allowPartial   bool
 	force          bool
+	redownload     bool
+	output         string
+	version        bool
 }
 
 const (
@@ -66,6 +76,8 @@ func main() {
 
 // run wires the process and maps errors to exit codes.
 func run(args []string) int {
+	prevQuiet := logQuiet
+	defer func() { logQuiet = prevQuiet }()
 	fl, err := parseFlags(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -73,6 +85,10 @@ func run(args []string) int {
 		}
 		logf("FATAL: %v", err)
 		return exitFail
+	}
+	if fl.version {
+		fmt.Println("mexporter", Version)
+		return exitOK
 	}
 	if fl.initSession {
 		if err := bootstrapSession(fl); err != nil {
@@ -91,6 +107,7 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	logQuiet = fl.quiet
 	sess, err := session.Load(fl.sessionPath)
 	if err != nil {
 		return fail(err)
@@ -104,7 +121,7 @@ func run(args []string) int {
 		Email:        sess.Email,
 		LegacyToken:  sess.AccessToken,
 		Token:        sess.Token,
-		CookieHeader: sess.CookieHeader(time.Now()),
+		CookieHeader: cookieHeaderForBase(sess, fl.baseURL),
 		BaseURL:      fl.baseURL,
 	})
 	nodes, err := loadNodes(ctx, cli)
@@ -143,6 +160,12 @@ func parseFlags(args []string) (cliFlags, error) {
 	if err := fs.Parse(args); err != nil {
 		return cliFlags{}, err
 	}
+	if fl.output != "" && fl.outDir != "" && fl.output != fl.outDir {
+		return cliFlags{}, errors.New("-out and -output are aliases; pass only one")
+	}
+	if fl.output != "" {
+		fl.outDir = fl.output
+	}
 	return fl, nil
 }
 
@@ -161,9 +184,12 @@ func newFlagSet(fl *cliFlags) *flag.FlagSet {
 	fs.BoolVar(&fl.listOnly, "list", false, "print the folder tree and exit")
 	fs.BoolVar(&fl.dryRun, "dry-run", false, "enumerate messages without downloading")
 	fs.BoolVar(&fl.verbose, "v", false, "log every downloaded message")
+	fs.BoolVar(&fl.quiet, "q", false, "suppress informational log output (fatal errors are still printed)")
 	fs.BoolVar(&fl.noTUI, "no-tui", false, "use config folders without the selector")
 	fs.BoolVar(&fl.initSession, "init-session", false, "create or replace the session file via guided manual login/import")
 	fs.BoolVar(&fl.refreshSession, "refresh-session", false, "refresh the web-session token from the mail UI using the stored cookies")
+	fs.BoolVar(&fl.redownload, "redownload", false, "redownload all messages regardless of journal")
+	fs.StringVar(&fl.output, "output", "", "alias for -out")
 	fs.StringVar(&fl.loginURL, "login-url", "https://e.mail.ru/", "URL to open in browser during -init-session")
 	fs.StringVar(&fl.baseURL, "base-url", "", "mail API base URL (default: https://e.mail.ru/api/v1/)")
 	fs.BoolVar(&fl.verify, "verify", false, "check the journal against existing files and exit")
@@ -171,6 +197,7 @@ func newFlagSet(fl *cliFlags) *flag.FlagSet {
 	fs.BoolVar(&fl.jsonOut, "json", false, "write machine-readable JSON to stdout")
 	fs.BoolVar(&fl.allowPartial, "allow-partial", false, "exit 0 even when some folders or threads failed")
 	fs.BoolVar(&fl.force, "force", false, "replace an existing session or stale lock")
+	fs.BoolVar(&fl.version, "version", false, "print version and exit")
 	return fs
 }
 
@@ -186,6 +213,9 @@ func loadNodes(ctx context.Context, cli *mailapi.Client) ([]*layout.Node, error)
 
 // applyFlags lets explicit flags override persisted defaults.
 func applyFlags(cfg *config.Config, fl cliFlags) {
+	if fl.output != "" {
+		cfg.OutDir = fl.output
+	}
 	if fl.outDir != "" {
 		cfg.OutDir = fl.outDir
 	}
@@ -277,12 +307,48 @@ func splitIDs(raw string) []string {
 }
 
 // execute opens the journal and runs the exporter.
-func execute(ctx context.Context, cli *mailapi.Client, nodes []*layout.Node, ids []string, cfg config.Config, email string, fl cliFlags) int {
+func execute(ctx context.Context, cli *mailapi.Client, nodes []*layout.Node, ids []string, cfg config.Config, email string, fl cliFlags) (code int) {
 	if len(ids) == 0 {
 		logf("no folders selected: pass -folders or run the selector")
 		return exitFail
 	}
 	accountDir := filepath.Join(cfg.OutDir, layout.SanitizeName(email, 80))
+	opts := exporter.Options{
+		AccountDir:    accountDir,
+		Folders:       ids,
+		Workers:       cfg.Workers,
+		Delay:         time.Duration(cfg.DelayMS) * time.Millisecond,
+		Limit:         fl.limit,
+		PageSize:      fl.pageSize,
+		DryRun:        fl.dryRun,
+		Verbose:       fl.verbose,
+		IgnoreJournal: fl.redownload,
+		Logf:          logf,
+	}
+	if !fl.quiet {
+		opts.Progress = os.Stderr
+	}
+
+	// Dry-run must not create directories, locks, manifests or a journal.
+	if fl.dryRun {
+		logf("dry-run mode: enumerating messages without writing anything")
+		svc := exporter.New(cli, nil, opts)
+		summary, err := svc.Run(ctx, nodes)
+		if err != nil {
+			logf("dry-run stopped: %v", err)
+			return exitFor(err)
+		}
+		if fl.jsonOut {
+			printSummaryJSON(summary, accountDir)
+		} else {
+			printSummary(summary, accountDir)
+		}
+		if summary.Partial && !fl.allowPartial {
+			return exitFail
+		}
+		return exitOK
+	}
+
 	if err := os.MkdirAll(accountDir, 0o755); err != nil {
 		return fail(fmt.Errorf("create output dir: %w", err))
 	}
@@ -301,21 +367,13 @@ func execute(ctx context.Context, cli *mailapi.Client, nodes []*layout.Node, ids
 	defer func() {
 		if cerr := j.Close(); cerr != nil {
 			logf("journal close: %v", cerr)
+			if code == exitOK {
+				code = exitFail
+			}
 		}
 	}()
 
-	svc := exporter.New(cli, j, exporter.Options{
-		AccountDir: accountDir,
-		Folders:    ids,
-		Workers:    cfg.Workers,
-		Delay:      time.Duration(cfg.DelayMS) * time.Millisecond,
-		Limit:      fl.limit,
-		PageSize:   fl.pageSize,
-		DryRun:     fl.dryRun,
-		Verbose:    fl.verbose,
-		Progress:   os.Stderr,
-		Logf:       logf,
-	})
+	svc := exporter.New(cli, j, opts)
 	summary, err := svc.Run(ctx, nodes)
 	if err != nil {
 		logf("export stopped: %v", err)
@@ -341,7 +399,7 @@ func fail(err error) int {
 	if errors.Is(err, mailapi.ErrAuth) && !hasAuthHint(err) {
 		err = fmt.Errorf("%w; run -refresh-session to renew the web-session token, or -init-session -force if the cookies expired", err)
 	}
-	logf("FATAL: %v", err)
+	errorf("FATAL: %v", err)
 	return exitFor(err)
 }
 
@@ -370,7 +428,7 @@ func printSummary(s exporter.Summary, accountDir string) {
 	logf("done: found=%d downloaded=%d failed=%d skipped=%d", s.Found, s.Downloaded, s.Failed, s.Skipped)
 	logf("threads: failed=%d partial=%d | failed folders=%d | partial=%t",
 		s.ThreadsFailed, s.ThreadsPartial, s.FailedFolders, s.Partial)
-	logf("total size: %s", humanBytes(s.Bytes))
+	logf("total size: %s", util.HumanBytes(s.Bytes))
 	for _, f := range s.PerFolder {
 		if f.Found == 0 && f.Downloaded == 0 && f.Failed == 0 &&
 			f.ThreadsFailed == 0 && f.ThreadsPartial == 0 && !f.Partial {
@@ -436,20 +494,6 @@ func printTree(nodes []*layout.Node) {
 	}
 }
 
-// humanBytes formats a byte count.
-func humanBytes(b int64) string {
-	const unit = 1024
-	if b < unit {
-		return strconv.FormatInt(b, 10) + " B"
-	}
-	div, exp := int64(unit), 0
-	for n := b / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.2f %cB", float64(b)/float64(div), "KMGTPE"[exp])
-}
-
 // gateSession checks a fresh session against the API before it is written.
 // An explicit rejection blocks the save; any other failure only warns,
 // because the capture path has just verified the same session.
@@ -460,7 +504,7 @@ func gateSession(fl cliFlags, s session.Session) error {
 		Email:        s.Email,
 		LegacyToken:  s.AccessToken,
 		Token:        s.Token,
-		CookieHeader: s.CookieHeader(time.Now()),
+		CookieHeader: cookieHeaderForBase(s, fl.baseURL),
 		BaseURL:      fl.baseURL,
 	})
 	_, err := cli.Probe(ctx)
@@ -472,6 +516,16 @@ func gateSession(fl cliFlags, s session.Session) error {
 	}
 	logf("session check failed (%v); saving without API verification", err)
 	return nil
+}
+
+// cookieHeaderForBase sends only cookies that match the API host. An invalid
+// or empty base URL keeps the legacy behavior and lets the client report it.
+func cookieHeaderForBase(s session.Session, baseURL string) string {
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Hostname() == "" {
+		return s.CookieHeader(time.Now())
+	}
+	return s.CookieHeaderForHost(time.Now(), u.Hostname())
 }
 
 // yesNo formats optional secret presence for logs without revealing it.
@@ -505,7 +559,7 @@ func runRefreshSession(fl cliFlags) int {
 		Email:        sess.Email,
 		LegacyToken:  sess.AccessToken,
 		Token:        sess.Token,
-		CookieHeader: sess.CookieHeader(time.Now()),
+		CookieHeader: cookieHeaderForBase(sess, fl.baseURL),
 		BaseURL:      fl.baseURL,
 	})
 	token, email, err := bootstrap.FetchWebToken(ctx)
@@ -520,7 +574,7 @@ func runRefreshSession(fl cliFlags) int {
 	verify := mailapi.New(mailapi.Options{
 		Email:        sess.Email,
 		Token:        sess.Token,
-		CookieHeader: sess.CookieHeader(time.Now()),
+		CookieHeader: cookieHeaderForBase(sess, fl.baseURL),
 		BaseURL:      fl.baseURL,
 	})
 	if _, err := verify.Probe(ctx); err != nil {
@@ -544,7 +598,7 @@ func runVerify(fl cliFlags) int {
 	if email == "" {
 		sess, loadErr := session.Load(fl.sessionPath)
 		if loadErr != nil {
-			return fail(errors.New("verify needs an account: set email in config or provide a session file"))
+			return fail(fmt.Errorf("verify needs an account: set email in config or provide a session file: %w", loadErr))
 		}
 		email = sess.Email
 	}
@@ -709,43 +763,104 @@ func openBrowser(url string) error {
 	default:
 		cmd = exec.Command("xdg-open", url)
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// Reap the child on Unix; Windows has no zombie state, but Wait is still
+	// the correct way to release process handles.
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // acquireLock prevents two exporters from writing the same account directory.
-// A lock older than 24 hours is treated as stale; -force removes any lock.
+// The lock carries an owner token, so a release can never remove a lock that
+// was taken over by -force. Age alone is not treated as staleness: only an
+// explicit -force overrides a lock.
 func acquireLock(accountDir string, force bool) (func(), error) {
 	path := filepath.Join(accountDir, ".mexporter.lock")
-	for {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "pid=%d\nstarted=%s\n", os.Getpid(), time.Now().Format(time.RFC3339))
+	token, err := lockToken()
+	if err != nil {
+		return nil, fmt.Errorf("create export lock token: %w", err)
+	}
+	content := fmt.Sprintf("token=%s\npid=%d\nstarted=%s\n", token, os.Getpid(), time.Now().Format(time.RFC3339))
+
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err == nil {
+		if _, werr := f.WriteString(content); werr != nil {
 			_ = f.Close()
-			return func() { _ = os.Remove(path) }, nil
+			_ = os.Remove(path)
+			return nil, fmt.Errorf("write export lock: %w", werr)
 		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("create export lock: %w", err)
+		if cerr := f.Close(); cerr != nil {
+			_ = os.Remove(path)
+			return nil, fmt.Errorf("close export lock: %w", cerr)
 		}
-		info, statErr := os.Stat(path)
-		if statErr != nil {
-			return nil, fmt.Errorf("inspect export lock: %w", statErr)
+		return func() { releaseLock(path, token) }, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create export lock: %w", err)
+	}
+	if !force {
+		lockPID, _ := parseLockPID(path)
+		msg := fmt.Sprintf("another exporter is using %s; wait for it to finish or pass -force", accountDir)
+		if lockPID > 0 {
+			msg = fmt.Sprintf("another exporter (PID %d) is using %s; wait for it or pass -force", lockPID, accountDir)
 		}
-		if force || time.Since(info.ModTime()) > 24*time.Hour {
-			if force {
-				logf("removing existing export lock %s", path)
-			} else {
-				logf("removing stale export lock %s", path)
-			}
-			if rmErr := os.Remove(path); rmErr != nil {
-				return nil, fmt.Errorf("remove export lock: %w", rmErr)
-			}
-			continue
-		}
-		return nil, fmt.Errorf("another exporter is using %s; wait for it to finish or pass -force", accountDir)
+		return nil, errors.New(msg)
+	}
+	logf("removing export lock %s because -force was passed", path)
+	if rmErr := os.Remove(path); rmErr != nil {
+		return nil, fmt.Errorf("remove export lock: %w", rmErr)
+	}
+	return acquireLock(accountDir, false)
+}
+
+// releaseLock removes the lock only when this process still owns it.
+func releaseLock(path, token string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	if strings.Contains(string(raw), "token="+token+"\n") {
+		_ = os.Remove(path)
 	}
 }
 
+func lockToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// parseLockPID reads the pid from a lock file.
+func parseLockPID(path string) (int, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		var pid int
+		if _, err := fmt.Sscanf(line, "pid=%d", &pid); err == nil {
+			return pid, nil
+		}
+	}
+	return 0, errors.New("pid not found in lock file")
+}
+
+var logQuiet bool // set from flags
+
 // logf writes a timestamped line to stderr.
 func logf(format string, args ...any) {
+	if logQuiet {
+		return
+	}
+	errorf(format, args...)
+}
+
+// errorf writes a timestamped line even with -q: fatal diagnostics must never
+// be suppressed.
+func errorf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
 }

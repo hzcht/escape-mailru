@@ -28,16 +28,18 @@ const (
 	backoffFactor        = 3
 	maxAttempts          = 3
 	journalWriteTimeout  = 10 * time.Second
+	maxWorkers           = 32
+	maxPageSize          = 500
+	defaultProgress      = 5 * time.Second
+	defaultRetryBackoff  = time.Second
 )
 
-var (
-	// progressInterval is a variable so tests can shorten it.
-	progressInterval = 5 * time.Second
-	// retryFirstBackoff is a variable so tests can avoid real waits.
-	retryFirstBackoff = time.Second
-	// errLimitReached stops enumeration when the user limit is reached.
-	errLimitReached = errors.New("message limit reached")
-)
+// ErrJournal marks a journal write failure: the run must stop instead of
+// reporting success while the source of truth is not updated.
+var ErrJournal = errors.New("journal write failed")
+
+// errLimitReached stops enumeration when the user limit is reached.
+var errLimitReached = errors.New("message limit reached")
 
 // API is the subset of mailapi.Client used by the exporter.
 type API interface {
@@ -56,8 +58,13 @@ type Options struct {
 	PageSize   int
 	DryRun     bool
 	Verbose    bool
-	Progress   io.Writer
-	Logf       func(format string, args ...any)
+	// IgnoreJournal re-downloads messages that the journal already marks done.
+	IgnoreJournal bool
+	Progress      io.Writer
+	Logf          func(format string, args ...any)
+	// ProgressInterval and RetryFirstBackoff are configurable for tests.
+	ProgressInterval  time.Duration
+	RetryFirstBackoff time.Duration
 }
 
 // FolderSummary reports one folder after a run.
@@ -114,6 +121,8 @@ type Service struct {
 	bytes          atomic.Int64
 	attempted      atomic.Int64
 	current        atomic.Value // string
+	rateMu         sync.Mutex
+	rateUntil      time.Time
 }
 
 // New builds a service. Zero workers/page size fall back to safe defaults.
@@ -121,8 +130,20 @@ func New(api API, j *journal.Journal, opts Options) *Service {
 	if opts.Workers <= 0 {
 		opts.Workers = 1
 	}
+	if opts.Workers > maxWorkers {
+		opts.Workers = maxWorkers
+	}
 	if opts.PageSize <= 0 {
 		opts.PageSize = 50
+	}
+	if opts.PageSize > maxPageSize {
+		opts.PageSize = maxPageSize
+	}
+	if opts.ProgressInterval <= 0 {
+		opts.ProgressInterval = defaultProgress
+	}
+	if opts.RetryFirstBackoff <= 0 {
+		opts.RetryFirstBackoff = defaultRetryBackoff
 	}
 	return &Service{api: api, journal: j, opts: opts, seen: map[string]struct{}{}}
 }
@@ -140,6 +161,10 @@ func (s *Service) Run(ctx context.Context, nodes []*layout.Node) (Summary, error
 	}
 	// Closed by Run after the progress goroutine is created.
 	defer func() { close(stop); progressWG.Wait() }()
+
+	if !s.opts.DryRun {
+		cleanupPartFiles(s.opts.AccountDir)
+	}
 
 	selected := s.selectedSet()
 	var out []FolderSummary
@@ -193,13 +218,6 @@ func (s *Service) selectedSet() map[string]bool {
 // streamed into the worker pool, so memory does not grow with the mailbox size.
 func (s *Service) runFolder(ctx context.Context, node *layout.Node) (FolderSummary, error) {
 	sum := FolderSummary{FolderID: node.ID.String(), Path: node.Path}
-	destDir := filepath.Join(s.opts.AccountDir, filepath.FromSlash(node.Path))
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return sum, fmt.Errorf("REQ-EXPORT-001: create folder dir: %w", err)
-	}
-	if node.MessagesTotal == 0 {
-		return sum, nil
-	}
 	s.current.Store(node.Path)
 	s.logf("folder %q: enumerating %d messages", node.Path, node.MessagesTotal)
 
@@ -230,7 +248,7 @@ func (s *Service) runFolder(ctx context.Context, node *layout.Node) (FolderSumma
 		}
 	}
 
-	pending := newPendingCache(s.opts.AccountDir, s.journal)
+	pending := newPendingCache(s.opts.AccountDir, s.journal, s.opts.IgnoreJournal)
 	stats, enumErr := s.enumerateFolder(ctx, node, func(j job) error {
 		sum.Found++
 		s.found.Add(1)
@@ -298,20 +316,54 @@ func (s *Service) reserve() bool {
 	}
 }
 
+// pauseRateLimit makes every worker wait until the server-provided pause has
+// elapsed, so a 429 does not turn into a thundering herd.
+func (s *Service) pauseRateLimit(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		d = time.Second
+	}
+	if d > 5*time.Minute {
+		d = 5 * time.Minute
+	}
+	s.rateMu.Lock()
+	until := time.Now().Add(d)
+	if until.After(s.rateUntil) {
+		s.rateUntil = until
+	}
+	s.rateMu.Unlock()
+	_ = s.waitRateLimit(ctx)
+}
+
+func (s *Service) waitRateLimit(ctx context.Context) error {
+	for {
+		s.rateMu.Lock()
+		until := s.rateUntil
+		s.rateMu.Unlock()
+		d := time.Until(until)
+		if d <= 0 {
+			return ctx.Err()
+		}
+		if err := sleepCtx(ctx, d); err != nil {
+			return err
+		}
+	}
+}
+
 // pendingCache answers resume checks from directory listings instead of one
 // os.Stat call per message.
 type pendingCache struct {
 	accountDir string
 	journal    *journal.Journal
+	ignore     bool
 	dirs       map[string]map[string]int64
 }
 
-func newPendingCache(accountDir string, j *journal.Journal) *pendingCache {
-	return &pendingCache{accountDir: accountDir, journal: j, dirs: map[string]map[string]int64{}}
+func newPendingCache(accountDir string, j *journal.Journal, ignore bool) *pendingCache {
+	return &pendingCache{accountDir: accountDir, journal: j, ignore: ignore, dirs: map[string]map[string]int64{}}
 }
 
 func (p *pendingCache) exists(j job) bool {
-	if p.journal == nil {
+	if p.journal == nil || p.ignore {
 		return false
 	}
 	e, ok := p.journal.Status(j.messageID)
@@ -390,7 +442,7 @@ func (s *Service) logf(format string, args ...any) {
 
 // progressLoop prints throughput every few seconds.
 func (s *Service) progressLoop(ctx context.Context, stop <-chan struct{}) {
-	ticker := time.NewTicker(progressInterval)
+	ticker := time.NewTicker(s.opts.ProgressInterval)
 	defer ticker.Stop()
 	var lastBytes int64
 	last := time.Now()
