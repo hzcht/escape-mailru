@@ -3,12 +3,16 @@ package exporter
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,7 +32,12 @@ type fakeAPI struct {
 	data        map[string][]byte
 	downloadErr map[string]error
 	listErr     map[string]error
+
+	mu          sync.Mutex
 	expanded    int
+	inflight    int
+	maxInflight int
+	expandDelay time.Duration
 }
 
 func newFake() *fakeAPI {
@@ -55,22 +64,40 @@ func (f *fakeAPI) ListPage(_ context.Context, folderID string, offset, _ int, _ 
 }
 
 func (f *fakeAPI) ThreadMessages(_ context.Context, threadID string) ([]mailapi.Message, error) {
+	f.mu.Lock()
 	f.expanded++
+	f.inflight++
+	if f.inflight > f.maxInflight {
+		f.maxInflight = f.inflight
+	}
+	delay := f.expandDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	f.mu.Lock()
+	f.inflight--
+	f.mu.Unlock()
 	if err := f.threadErr[threadID]; err != nil {
 		return nil, err
 	}
 	return f.threads[threadID], nil
 }
 
-func (f *fakeAPI) DownloadRaw(_ context.Context, messageID, _ string) ([]byte, error) {
+func (f *fakeAPI) DownloadTo(_ context.Context, messageID, _ string, w io.Writer) (int64, string, error) {
 	if err := f.downloadErr[messageID]; err != nil {
-		return nil, err
+		return 0, "", err
 	}
 	data, ok := f.data[messageID]
 	if !ok {
-		return nil, errors.New("missing fake data")
+		return 0, "", errors.New("missing fake data")
 	}
-	return data, nil
+	n, err := w.Write(data)
+	if err != nil {
+		return 0, "", err
+	}
+	sum := sha256.Sum256(data)
+	return int64(n), hex.EncodeToString(sum[:]), nil
 }
 
 func node(id, path string, total int) *layout.Node {
@@ -361,8 +388,8 @@ func TestFetchReturnsRateLimit(t *testing.T) {
 	f := newFake()
 	f.downloadErr["m1"] = mailapi.ErrRateLimited
 	s := New(f, nil, Options{})
-	_, err := s.fetch(context.Background(), job{messageID: "m1"})
-	if !errors.Is(err, mailapi.ErrRateLimited) {
+	dest := filepath.Join(t.TempDir(), "m1.eml")
+	if _, _, err := s.fetch(context.Background(), job{messageID: "m1"}, dest); !errors.Is(err, mailapi.ErrRateLimited) {
 		t.Fatalf("err = %v", err)
 	}
 }

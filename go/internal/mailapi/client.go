@@ -3,6 +3,8 @@ package mailapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +27,6 @@ const (
 	defaultReferer   = "https://e.mail.ru/"
 	listTimeout      = 90 * time.Second
 	threadTimeout    = 90 * time.Second
-	downloadTimeout  = 10 * time.Minute
 	probeTimeout     = 10 * time.Second
 	maxRetryPause    = 5 * time.Minute
 	maxDownloadTotal = 30 * time.Minute
@@ -35,6 +36,9 @@ const (
 	maxRetries       = 3
 	retryFactor      = 3
 	errorBodyBytes   = 4 << 10
+	// emlHeadBytes is how much of a download is inspected before it is streamed
+	// to disk. LooksLikeEml caps its own scan at the same size.
+	emlHeadBytes = 16 << 10
 )
 
 const defaultRetryBackoff = time.Second
@@ -44,6 +48,11 @@ var (
 	ErrAuth = errors.New("authorization failed (session expired)")
 	// ErrRateLimited means the server asked the client to slow down.
 	ErrRateLimited = errors.New("rate limited")
+	// ErrNotEML means the download response was not an RFC 5322 message, for
+	// example an HTML login page. The exporter retries these.
+	ErrNotEML = errors.New("response is not an eml message")
+	// ErrTooLarge means the message exceeds maxMessageBytes.
+	ErrTooLarge = errors.New("message exceeds the download limit")
 )
 
 // APIError is a non-authorization error returned by the mail API.
@@ -162,15 +171,10 @@ func (c *Client) buildURL(path string, params url.Values) string {
 func (c *Client) getBytes(ctx context.Context, path string, params url.Values, timeout time.Duration, limit int64) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.buildURL(path, params), nil)
+	req, err := c.newGet(ctx, path, params)
 	if err != nil {
-		// Do not wrap err: it can contain the full URL including the token.
-		return nil, errors.New("build request failed")
+		return nil, err
 	}
-	req.Header.Set("Cookie", c.cookies)
-	req.Header.Set("User-Agent", c.userAgent)
-	req.Header.Set("Referer", defaultReferer)
-	req.Header.Set("Accept", "application/json, text/plain, */*")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("http get %s: %w", path, sanitizeTransportError(err))
@@ -192,6 +196,20 @@ func (c *Client) getBytes(ctx context.Context, path string, params url.Values, t
 		return nil, fmt.Errorf("%s: response exceeds %d bytes", path, limit)
 	}
 	return raw, nil
+}
+
+// newGet builds an authenticated API GET. It never wraps the error with the
+// URL: the query carries the session token.
+func (c *Client) newGet(ctx context.Context, path string, params url.Values) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.buildURL(path, params), nil)
+	if err != nil {
+		return nil, errors.New("build request failed")
+	}
+	req.Header.Set("Cookie", c.cookies)
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Referer", defaultReferer)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	return req, nil
 }
 
 // retryAfter parses the Retry-After header in seconds or HTTP-date form.
@@ -591,37 +609,112 @@ func (c *Client) ThreadMessages(ctx context.Context, threadID string) ([]Message
 	return body.Messages, nil
 }
 
-// DownloadRaw fetches the original .eml bytes of one message.
+// DownloadTo streams the original .eml bytes of one message into w and returns
+// its size and SHA-256.
 //
-// REQ-EXPORT-002: the response is returned byte-for-byte; no transcoding.
-func (c *Client) DownloadRaw(ctx context.Context, messageID, folderID string) ([]byte, error) {
+// REQ-EXPORT-002: the response is written byte-for-byte; no transcoding. The
+// head of the body is inspected first, so a JSON envelope or an HTML page is
+// rejected before it reaches the destination: ErrNotEML asks the caller to
+// retry, ErrAuth and ErrTooLarge are terminal.
+func (c *Client) DownloadTo(ctx context.Context, messageID, folderID string, w io.Writer) (int64, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, maxDownloadTotal)
 	defer cancel()
 	params := url.Values{
 		"id":        {messageID},
 		"folder_id": {folderID},
 	}
-	var data []byte
+
+	var resp *http.Response
 	err := c.retry(ctx, func() error {
-		raw, err := c.getBytes(ctx, "messages/message/download", params, downloadTimeout, maxMessageBytes)
+		r, err := c.downloadResponse(ctx, params)
 		if err != nil {
 			return err
 		}
-		if len(raw) > 0 && raw[0] == '{' {
-			var env envelope
-			if json.Unmarshal(raw, &env) == nil {
-				if err := classifyEnvelope(env.Status); err != nil {
-					return err
-				}
-			}
-		}
-		data = raw
+		resp = r
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", messageID, err)
+		return 0, "", fmt.Errorf("download %s: %w", messageID, err)
 	}
-	return data, nil
+	defer func() { _ = resp.Body.Close() }()
+
+	buf := make([]byte, 64<<10)
+	head := make([]byte, 0, emlHeadBytes)
+	for len(head) < emlHeadBytes {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			head = append(head, buf[:n]...)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return 0, "", fmt.Errorf("download %s: read: %w", messageID, rerr)
+		}
+	}
+	if len(head) > 0 && head[0] == '{' {
+		var env envelope
+		if json.Unmarshal(head, &env) == nil {
+			if err := classifyEnvelope(env.Status); err != nil {
+				return 0, "", fmt.Errorf("download %s: %w", messageID, err)
+			}
+		}
+	}
+	if !LooksLikeEml(head) {
+		return 0, "", ErrNotEML
+	}
+
+	h := sha256.New()
+	total := int64(0)
+	write := func(p []byte) error {
+		total += int64(len(p))
+		if total > maxMessageBytes {
+			return ErrTooLarge
+		}
+		if _, err := w.Write(p); err != nil {
+			return fmt.Errorf("download %s: write: %w", messageID, err)
+		}
+		_, _ = h.Write(p)
+		return nil
+	}
+	if err := write(head); err != nil {
+		return 0, "", err
+	}
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if err := write(buf[:n]); err != nil {
+				return 0, "", err
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return 0, "", fmt.Errorf("download %s: read: %w", messageID, rerr)
+		}
+	}
+	return total, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// downloadResponse performs one download request. Status errors are classified
+// and their bodies closed, so c.retry can start a fresh attempt.
+func (c *Client) downloadResponse(ctx context.Context, params url.Values) (*http.Response, error) {
+	req, err := c.newGet(ctx, "messages/message/download", params)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http get download: %w", sanitizeTransportError(err))
+	}
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyBytes))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+		return nil, classifyHTTP(resp.StatusCode, string(body), retryAfter(resp))
+	}
+	return resp, nil
 }
 
 // LooksLikeEml checks that the payload starts with a plausible RFC 5322

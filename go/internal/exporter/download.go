@@ -2,10 +2,9 @@ package exporter
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,7 +82,7 @@ func (s *Service) downloadJob(ctx context.Context, j job) (string, int64, string
 	}
 	name := layout.SafeFilenameLimit(j.dateUnix, j.subject, j.messageID, maxName)
 	dest := filepath.Join(dir, name)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+	if err := s.ensureDir(filepath.Dir(dest)); err != nil {
 		return "", 0, "", fmt.Errorf("REQ-EXPORT-001: create folder dir: %w", err)
 	}
 	rel, err := filepath.Rel(s.opts.AccountDir, dest)
@@ -91,50 +90,48 @@ func (s *Service) downloadJob(ctx context.Context, j job) (string, int64, string
 		return "", 0, "", fmt.Errorf("REQ-EXPORT-005: relative path: %w", err)
 	}
 	rel = filepath.ToSlash(rel)
-	data, err := s.fetch(ctx, j)
+	size, sum, err := s.fetch(ctx, j, dest)
 	if err != nil {
 		return rel, 0, "", err
 	}
-	if err := fsutil.WriteFileAtomic(dest, data, 0o644); err != nil {
-		return rel, 0, "", fmt.Errorf("REQ-EXPORT-002: write %s: %w", rel, err)
-	}
-	st, err := os.Stat(dest)
-	if err != nil {
-		return rel, 0, "", fmt.Errorf("REQ-EXPORT-002: stat %s: %w", rel, err)
-	}
-	if st.Size() != int64(len(data)) {
-		return rel, 0, "", fmt.Errorf("REQ-EXPORT-002: %s size %d, want %d", rel, st.Size(), len(data))
-	}
-	sum := sha256.Sum256(data)
-	return rel, int64(len(data)), hex.EncodeToString(sum[:]), nil
+	return rel, size, sum, nil
 }
 
-// fetch downloads raw bytes and retries only when the server returned
+// fetch streams one message into dest, retrying only when the server returned
 // something that is not an .eml. Transport retries belong to mailapi.
-func (s *Service) fetch(ctx context.Context, j job) ([]byte, error) {
+func (s *Service) fetch(ctx context.Context, j job, dest string) (int64, string, error) {
 	backoff := s.opts.RetryFirstBackoff
 	if backoff <= 0 {
 		backoff = defaultRetryBackoff
 	}
 	var last error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		raw, err := s.api.DownloadRaw(ctx, j.messageID, j.folderID)
-		if err != nil {
-			return nil, err
+		var size int64
+		var sum string
+		err := fsutil.WriteStreamAtomic(dest, 0o644, func(w io.Writer) error {
+			var werr error
+			size, sum, werr = s.api.DownloadTo(ctx, j.messageID, j.folderID, w)
+			return werr
+		})
+		if err == nil {
+			return size, sum, nil
 		}
-		if mailapi.LooksLikeEml(raw) {
-			return raw, nil
+		if errors.Is(err, mailapi.ErrAuth) || errors.Is(err, context.Canceled) || errors.Is(err, mailapi.ErrTooLarge) {
+			return 0, "", err
 		}
-		last = fmt.Errorf("response is not a valid eml (%d bytes)", len(raw))
+		if !errors.Is(err, mailapi.ErrNotEML) {
+			return 0, "", err
+		}
+		last = err
 		if attempt == maxAttempts {
 			break
 		}
 		if err := fsutil.SleepCtx(ctx, backoff); err != nil {
-			return nil, err
+			return 0, "", err
 		}
 		backoff *= backoffFactor
 	}
-	return nil, last
+	return 0, "", last
 }
 
 // recordSuccess appends a downloaded entry.
@@ -194,15 +191,42 @@ func formatDate(ts int64) string {
 
 // Atomic writes and directory syncs live in internal/fsutil.
 
-// cleanupPartFiles removes stale temporary files left by an interrupted write.
-func cleanupPartFiles(root string) {
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if strings.HasPrefix(d.Name(), ".part-") {
-			_ = os.Remove(path) // #nosec G122 -- path is the WalkDir entry itself; only stale .part-* files match.
-		}
+// ensureDir creates dir once per run. A folder can hold thousands of files, and
+// MkdirAll would cost a syscall chain per message.
+func (s *Service) ensureDir(dir string) error {
+	s.dirMu.Lock()
+	if _, ok := s.dirs[dir]; ok {
+		s.dirMu.Unlock()
 		return nil
-	})
+	}
+	s.dirMu.Unlock()
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	s.dirMu.Lock()
+	if s.dirs == nil {
+		s.dirs = map[string]struct{}{}
+	}
+	s.dirs[dir] = struct{}{}
+	s.dirMu.Unlock()
+	return nil
+}
+
+// cleanupPartFiles removes stale temporary files left by an interrupted write
+// from one directory. Temp files are created next to their destination, so a
+// non-recursive sweep is enough; walking the whole account tree would cost more
+// than the export itself on large mailboxes.
+func cleanupPartFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(ent.Name(), ".part-") {
+			_ = os.Remove(filepath.Join(dir, ent.Name())) // #nosec G122 -- entry comes from ReadDir on the application-owned dir.
+		}
+	}
 }

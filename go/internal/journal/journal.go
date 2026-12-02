@@ -8,17 +8,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +29,9 @@ const (
 )
 
 const (
+	// snapshotEvery is the minimum number of new entries between snapshots; it
+	// grows with the journal so a large export does not rewrite the whole
+	// snapshot hundreds of times.
 	snapshotEvery  = 2000
 	snapshotPeriod = 30 * time.Second
 	flushSize      = 64 * 1024
@@ -72,6 +71,9 @@ type Snapshot struct {
 	UpdatedAt string  `json:"updated_at"`
 	Stats     Stats   `json:"stats"`
 	Entries   []Entry `json:"entries"`
+	// JSONLSize is the log size covered by Entries. When the log still has
+	// exactly this size on open, replaying it is unnecessary.
+	JSONLSize int64 `json:"jsonl_size,omitempty"`
 }
 
 // Stats aggregates journal entries.
@@ -89,12 +91,22 @@ type Journal struct {
 	dir      string
 	email    string
 	started  time.Time
-	entries  map[string]*Entry
+	entries  map[string]Entry
 	jsonl    *os.File
 	writer   *bufio.Writer
 	unsaved  int
 	lastSnap time.Time
 	closed   bool
+
+	// Group commit: Record flushes its line and takes a sequence number under
+	// mu, then waits until an fsync has covered that sequence. One syncer
+	// serves every record that flushed before it, so concurrent workers share
+	// one fsync instead of paying one each.
+	syncMu     sync.Mutex
+	flushSeq   uint64        // protected by syncMu
+	durableSeq uint64        // protected by syncMu
+	syncing    bool          // protected by syncMu
+	syncWait   chan struct{} // protected by syncMu; closed when a sync cycle ends
 
 	saveMu  sync.Mutex // Serializes snapshot writers.
 	closeMu sync.Mutex // Makes Close idempotent.
@@ -105,7 +117,7 @@ func Open(dir, email string) (*Journal, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, fmt.Errorf("REQ-EXPORT-003: create journal dir: %w", err)
 	}
-	j := &Journal{dir: dir, email: email, started: time.Now(), entries: map[string]*Entry{}}
+	j := &Journal{dir: dir, email: email, started: time.Now(), entries: map[string]Entry{}}
 	if err := j.load(); err != nil {
 		return nil, err
 	}
@@ -125,7 +137,7 @@ func Open(dir, email string) (*Journal, error) {
 
 // OpenReadOnly loads the journal without creating or modifying files.
 func OpenReadOnly(dir, email string) (*Journal, error) {
-	j := &Journal{dir: dir, email: email, started: time.Now(), entries: map[string]*Entry{}}
+	j := &Journal{dir: dir, email: email, started: time.Now(), entries: map[string]Entry{}}
 	if err := j.load(); err != nil {
 		return nil, err
 	}
@@ -203,7 +215,7 @@ func repairJSONLTail(path string) error {
 // crash-safe source of truth, but an empty or truncated JSONL must not erase
 // entries that are already in the snapshot.
 func (j *Journal) load() error {
-	snapErr := j.loadSnapshot()
+	snapSize, snapErr := j.loadSnapshot()
 	f, err := os.Open(filepath.Join(j.dir, jsonlName))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -212,6 +224,11 @@ func (j *Journal) load() error {
 		return fmt.Errorf("REQ-EXPORT-003: open jsonl: %w", err)
 	}
 	defer func() { _ = f.Close() }() // NOERR: read-only close.
+	// The snapshot records the log size it covers; when the log has not grown
+	// since, replaying it would only re-parse every line.
+	if info, statErr := f.Stat(); statErr == nil && snapSize > 0 && info.Size() == snapSize {
+		return nil
+	}
 	n, err := j.scan(f)
 	if err != nil {
 		return err
@@ -223,25 +240,24 @@ func (j *Journal) load() error {
 	return nil
 }
 
-func (j *Journal) loadSnapshot() error {
+func (j *Journal) loadSnapshot() (int64, error) {
 	raw, err := os.ReadFile(filepath.Join(j.dir, snapshotName))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return 0, nil
 		}
-		return fmt.Errorf("REQ-EXPORT-003: read snapshot: %w", err)
+		return 0, fmt.Errorf("REQ-EXPORT-003: read snapshot: %w", err)
 	}
 	var snap Snapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
-		return fmt.Errorf("REQ-EXPORT-003: parse snapshot: %w", err)
+		return 0, fmt.Errorf("REQ-EXPORT-003: parse snapshot: %w", err)
 	}
 	for i := range snap.Entries {
-		e := snap.Entries[i]
-		if e.MessageID != "" {
-			j.entries[e.MessageID] = &e
+		if e := snap.Entries[i]; e.MessageID != "" {
+			j.entries[e.MessageID] = e
 		}
 	}
-	return nil
+	return snap.JSONLSize, nil
 }
 
 // scan reads the append-only log into the index and returns the number of
@@ -256,8 +272,7 @@ func (j *Journal) scan(f *os.File) (int, error) {
 		}
 		var e Entry
 		if json.Unmarshal(sc.Bytes(), &e) == nil && e.MessageID != "" {
-			cp := e
-			j.entries[e.MessageID] = &cp
+			j.entries[e.MessageID] = e
 			n++
 		}
 	}
@@ -275,7 +290,7 @@ func (j *Journal) Status(messageID string) (Entry, bool) {
 	if !ok {
 		return Entry{}, false
 	}
-	return *e, true
+	return e, true
 }
 
 // MaxDateUnix returns the largest message Date among downloaded entries, in
@@ -302,9 +317,10 @@ func (j *Journal) MaxDateUnix() (int64, bool) {
 	return max, found
 }
 
-// Record stores an entry and appends it to the log. The JSONL line is written
-// and synced before the in-memory index is updated, so a failed write cannot
-// leave a false "downloaded" entry behind.
+// Record stores an entry and appends it to the log. The line is fsynced before
+// Record returns, so a reported success cannot be lost on a crash. Concurrent
+// records batch into one fsync: each takes a flush sequence number and waits
+// until a sync covers it.
 func (j *Journal) Record(ctx context.Context, e Entry) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -332,36 +348,81 @@ func (j *Journal) Record(ctx context.Context, e Entry) error {
 		j.mu.Unlock()
 		return fmt.Errorf("REQ-EXPORT-003: flush jsonl: %w", err)
 	}
-	if err := j.jsonl.Sync(); err != nil {
-		j.mu.Unlock()
-		return fmt.Errorf("REQ-EXPORT-003: sync jsonl: %w", err)
-	}
-	cp := e
-	j.entries[e.MessageID] = &cp
+	j.syncMu.Lock()
+	j.flushSeq++
+	mySeq := j.flushSeq
+	j.syncMu.Unlock()
+
+	j.entries[e.MessageID] = e
 	j.unsaved++
-	needSave := j.unsaved >= snapshotEvery || time.Since(j.lastSnap) >= snapshotPeriod
+	// Scale the interval with the journal: a fixed 2000 entries would rewrite
+	// the whole snapshot hundreds of times during a large export.
+	every := snapshotEvery
+	if n := len(j.entries) / 10; n > every {
+		every = n
+	}
+	needSave := j.unsaved >= every || time.Since(j.lastSnap) >= snapshotPeriod
 	if needSave {
 		j.unsaved = 0
 		j.lastSnap = time.Now()
 	}
 	j.mu.Unlock()
 
+	if err := j.makeDurable(ctx, mySeq); err != nil {
+		return err
+	}
 	if needSave {
 		return j.save(ctx)
 	}
 	return nil
 }
 
-// save writes a snapshot without holding the index lock while serializing or
-// writing the whole map.
-func (j *Journal) save(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	j.saveMu.Lock()
-	defer j.saveMu.Unlock()
+// makeDurable waits until an fsync started after seq has completed. One
+// goroutine syncs for everyone who flushed before it; the rest wait for that
+// cycle and retry only if their own write was flushed too late.
+func (j *Journal) makeDurable(ctx context.Context, seq uint64) error {
+	for {
+		j.syncMu.Lock()
+		if j.durableSeq >= seq {
+			j.syncMu.Unlock()
+			return nil
+		}
+		if j.syncing {
+			ch := j.syncWait
+			j.syncMu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		target := j.flushSeq
+		ch := make(chan struct{})
+		j.syncing = true
+		j.syncWait = ch
+		j.syncMu.Unlock()
 
+		err := j.jsonl.Sync()
+
+		j.syncMu.Lock()
+		if err == nil {
+			j.durableSeq = target
+		}
+		j.syncing = false
+		close(ch)
+		j.syncMu.Unlock()
+		if err != nil {
+			return fmt.Errorf("REQ-EXPORT-003: sync jsonl: %w", err)
+		}
+	}
+}
+
+// snapshotData copies the index into a snapshot. Serialization and the stats
+// pass happen outside the index lock.
+func (j *Journal) snapshotData() Snapshot {
 	j.mu.Lock()
+	defer j.mu.Unlock()
 	snap := Snapshot{
 		Version:   1,
 		Email:     j.email,
@@ -370,13 +431,20 @@ func (j *Journal) save(ctx context.Context) error {
 		Entries:   make([]Entry, 0, len(j.entries)),
 	}
 	for _, e := range j.entries {
-		snap.Entries = append(snap.Entries, *e)
+		snap.Entries = append(snap.Entries, e)
 	}
-	j.mu.Unlock()
+	// Captured under the same lock as the entries: every line included above is
+	// already flushed, so this size is exactly what the snapshot covers.
+	if j.jsonl != nil {
+		if info, err := j.jsonl.Stat(); err == nil {
+			snap.JSONLSize = info.Size()
+		}
+	}
+	return snap
+}
 
-	sort.Slice(snap.Entries, func(a, b int) bool {
-		return snap.Entries[a].MessageID < snap.Entries[b].MessageID
-	})
+// snapshotStats recounts the snapshot counters.
+func snapshotStats(snap *Snapshot) {
 	for i := range snap.Entries {
 		e := &snap.Entries[i]
 		switch e.Status {
@@ -390,7 +458,22 @@ func (j *Journal) save(ctx context.Context) error {
 		}
 	}
 	snap.Stats.Total = len(snap.Entries)
-	raw, err := json.MarshalIndent(&snap, "", "  ")
+}
+
+// save writes a snapshot without holding the index lock while serializing or
+// writing the whole map.
+func (j *Journal) save(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	j.saveMu.Lock()
+	defer j.saveMu.Unlock()
+
+	snap := j.snapshotData()
+	snapshotStats(&snap)
+	// Entries stay in map order: the snapshot is a read cache regenerated from
+	// the JSONL, so sorting it on every save only adds O(n log n).
+	raw, err := json.Marshal(&snap)
 	if err != nil {
 		return fmt.Errorf("REQ-EXPORT-003: encode snapshot: %w", err)
 	}
@@ -436,7 +519,7 @@ func (j *Journal) Entries() []Entry {
 	defer j.mu.Unlock()
 	out := make([]Entry, 0, len(j.entries))
 	for _, e := range j.entries {
-		out = append(out, *e)
+		out = append(out, e)
 	}
 	sort.Slice(out, func(a, b int) bool {
 		return out[a].MessageID < out[b].MessageID
@@ -444,220 +527,6 @@ func (j *Journal) Entries() []Entry {
 	return out
 }
 
-// VerifyIssue describes one downloaded entry that does not match its file.
-type VerifyIssue struct {
-	MessageID string `json:"message_id"`
-	Dest      string `json:"dest"`
-	Kind      string `json:"kind"`
-	Detail    string `json:"detail"`
-}
-
-// VerifyReport summarizes an offline check of downloaded journal entries.
-type VerifyReport struct {
-	Total        int           `json:"total"`
-	OK           int           `json:"ok"`
-	Missing      int           `json:"missing"`
-	SizeMismatch int           `json:"size_mismatch"`
-	HashMismatch int           `json:"hash_mismatch"`
-	NoHash       int           `json:"no_hash"`
-	Unsafe       int           `json:"unsafe"`
-	Unreadable   int           `json:"unreadable"`
-	Issues       []VerifyIssue `json:"issues"`
-	Truncated    bool          `json:"truncated"`
-}
-
-const verifyIssueLimit = 100
-
-// verifyResult is the outcome of one entry, collected before the report is
-// assembled in journal order.
-type verifyResult struct {
-	ok           bool
-	missing      int
-	sizeMismatch int
-	hashMismatch int
-	noHash       int
-	unsafe       int
-	unreadable   int
-	issues       []VerifyIssue
-}
-
-// Verify checks downloaded entries against files below accountDir. With full
-// set, it also compares SHA-256 for entries written by newer versions.
-//
-// Entries are checked by a small worker pool; hashing a large mailbox is I/O
-// bound. The report is assembled afterwards in journal order, so the output
-// stays deterministic.
-func (j *Journal) Verify(accountDir string, full bool) (VerifyReport, error) {
-	abs, err := filepath.Abs(accountDir)
-	if err != nil {
-		return VerifyReport{}, fmt.Errorf("REQ-EXPORT-003: resolve account dir: %w", err)
-	}
-	entries := j.Entries()
-	// Filter in place: Entries already returned a private copy, so a second
-	// slice would double peak memory on large journals.
-	work := entries[:0]
-	for _, e := range entries {
-		if e.Status == StatusDownloaded {
-			work = append(work, e)
-		}
-	}
-	results := make([]verifyResult, len(work))
-	workers := verifyWorkers(len(work))
-	if workers <= 1 {
-		for i := range work {
-			results[i] = verifyEntry(abs, work[i], full)
-		}
-	} else {
-		var wg sync.WaitGroup
-		indexes := make(chan int)
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() { // Lifecycle: exits when indexes closes; joined by wg.Wait.
-				defer wg.Done()
-				for i := range indexes {
-					results[i] = verifyEntry(abs, work[i], full)
-				}
-			}()
-		}
-		for i := range work {
-			indexes <- i
-		}
-		close(indexes)
-		wg.Wait()
-	}
-	rep := VerifyReport{Total: len(work)}
-	for _, r := range results {
-		rep.Missing += r.missing
-		rep.SizeMismatch += r.sizeMismatch
-		rep.HashMismatch += r.hashMismatch
-		rep.NoHash += r.noHash
-		rep.Unsafe += r.unsafe
-		rep.Unreadable += r.unreadable
-		if r.ok {
-			rep.OK++
-		}
-		for _, issue := range r.issues {
-			if len(rep.Issues) >= verifyIssueLimit {
-				rep.Truncated = true
-				break
-			}
-			rep.Issues = append(rep.Issues, issue)
-		}
-	}
-	return rep, nil
-}
-
-// verifyWorkers bounds the parallelism; more than a few readers only thrash
-// the disk.
-func verifyWorkers(n int) int {
-	if n < 2 {
-		return 1
-	}
-	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
-	}
-	if workers > n {
-		workers = n
-	}
-	return workers
-}
-
-// verifyEntry checks one downloaded journal entry against its file.
-func verifyEntry(abs string, e Entry, full bool) verifyResult {
-	var res verifyResult
-	addIssue := func(kind, detail string) {
-		res.issues = append(res.issues, VerifyIssue{
-			MessageID: e.MessageID,
-			Dest:      e.Dest,
-			Kind:      kind,
-			Detail:    detail,
-		})
-	}
-	dest := strings.TrimSpace(e.Dest)
-	if dest == "" {
-		res.missing++
-		addIssue("missing-path", "")
-		return res
-	}
-	clean := filepath.Clean(filepath.FromSlash(dest))
-	if filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" ||
-		clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-		res.unsafe++
-		addIssue("unsafe-path", dest)
-		return res
-	}
-	path := filepath.Join(abs, clean)
-	rel, relErr := filepath.Rel(abs, path)
-	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		res.unsafe++
-		addIssue("unsafe-path", dest)
-		return res
-	}
-	st, statErr := os.Stat(path)
-	if statErr != nil {
-		if os.IsNotExist(statErr) {
-			res.missing++
-		} else {
-			res.unreadable++
-		}
-		addIssue("stat", statErr.Error())
-		return res
-	}
-	if st.IsDir() {
-		res.unreadable++
-		addIssue("not-file", dest)
-		return res
-	}
-	bad := false
-	if e.Size > 0 && st.Size() != e.Size {
-		bad = true
-		res.sizeMismatch++
-		addIssue("size", fmt.Sprintf("file=%d journal=%d", st.Size(), e.Size))
-	} else if e.Size == 0 && st.Size() == 0 {
-		bad = true
-		res.sizeMismatch++
-		addIssue("empty", "")
-	}
-	if full {
-		if e.SHA256 == "" {
-			res.noHash++
-		} else {
-			got, readErr := sha256File(path)
-			if readErr != nil {
-				bad = true
-				res.unreadable++
-				addIssue("read", readErr.Error())
-			} else if !strings.EqualFold(got, e.SHA256) {
-				bad = true
-				res.hashMismatch++
-				addIssue("hash", fmt.Sprintf("file=%s journal=%s", got, e.SHA256))
-			}
-		}
-	}
-	res.ok = !bad
-	return res
-}
-
-// sha256File streams a file through SHA-256 without loading it into memory.
-func sha256File(path string) (string, error) {
-	f, err := os.Open(path) // #nosec G304 -- verifyEntry proved path stays below the account dir.
-	if err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		_ = f.Close()
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// Close writes the final snapshot, then flushes and closes the log.
-// It is idempotent and always releases the file even when the snapshot fails.
 func (j *Journal) Close() error {
 	j.closeMu.Lock()
 	defer j.closeMu.Unlock()

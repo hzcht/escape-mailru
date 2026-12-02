@@ -47,7 +47,8 @@ var errLimitReached = errors.New("message limit reached")
 type API interface {
 	ListPage(ctx context.Context, folderID string, offset, limit int, order mailapi.Order) (*mailapi.ListBody, error)
 	ThreadMessages(ctx context.Context, threadID string) ([]mailapi.Message, error)
-	DownloadRaw(ctx context.Context, messageID, folderID string) ([]byte, error)
+	// DownloadTo streams one raw .eml into w and returns its size and SHA-256.
+	DownloadTo(ctx context.Context, messageID, folderID string, w io.Writer) (int64, string, error)
 }
 
 // Options controls one export run.
@@ -129,6 +130,9 @@ type Service struct {
 	cache   *threadCache
 	seen    map[string]struct{}
 
+	dirMu sync.Mutex
+	dirs  map[string]struct{}
+
 	found          atomic.Int64
 	downloaded     atomic.Int64
 	failed         atomic.Int64
@@ -169,7 +173,14 @@ func New(api API, j *journal.Journal, opts Options) *Service {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	s := &Service{api: api, journal: j, opts: opts, logger: opts.Logger, seen: map[string]struct{}{}}
+	s := &Service{
+		api:     api,
+		journal: j,
+		opts:    opts,
+		logger:  opts.Logger,
+		seen:    map[string]struct{}{},
+		dirs:    map[string]struct{}{},
+	}
 	if opts.AccountDir != "" {
 		s.cache = loadThreadCache(opts.AccountDir, opts.Logger)
 	}

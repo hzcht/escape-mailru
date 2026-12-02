@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"mexporter/internal/mailapi"
 )
@@ -34,38 +35,54 @@ type Node struct {
 //
 // REQ-EXPORT-005: unsafe characters are replaced, trailing dots/spaces removed.
 func SanitizeName(name string, maxRunes int) string {
-	name = strings.Map(func(r rune) rune {
-		switch r {
-		case '<', '>', ':', '"', '/', '\\', '|', '?', '*':
-			return '_'
-		}
-		if r < 32 {
-			return '_'
-		}
-		return r
-	}, name)
+	if needsReplacement(name) {
+		name = strings.Map(func(r rune) rune {
+			switch r {
+			case '<', '>', ':', '"', '/', '\\', '|', '?', '*':
+				return '_'
+			}
+			if r < 32 {
+				return '_'
+			}
+			return r
+		}, name)
+	}
 	name = strings.Join(strings.Fields(name), " ")
 	name = strings.Trim(name, " .")
 	if name == "" {
 		name = "_"
 	}
-	if maxRunes > 0 {
+	if maxRunes > 0 && utf8.RuneCountInString(name) > maxRunes {
 		runes := []rune(name)
-		if len(runes) > maxRunes {
-			name = strings.TrimRight(string(runes[:maxRunes]), " .")
-			if name == "" {
-				name = "_"
-			}
+		name = strings.TrimRight(string(runes[:maxRunes]), " .")
+		if name == "" {
+			name = "_"
 		}
 	}
-	upper := strings.ToUpper(name)
-	if i := strings.IndexByte(upper, '.'); i > 0 {
-		upper = upper[:i]
+	// Reserved device names are at most four characters; skip the case folding
+	// allocation for everything else.
+	stem := name
+	if i := strings.IndexByte(stem, '.'); i > 0 {
+		stem = stem[:i]
 	}
-	if reservedNames[upper] {
+	if len(stem) <= 4 && reservedNames[strings.ToUpper(stem)] {
 		name = "_" + name
 	}
 	return name
+}
+
+// needsReplacement reports whether SanitizeName has to rewrite characters.
+func needsReplacement(s string) bool {
+	for _, r := range s {
+		if r < 32 {
+			return true
+		}
+		switch r {
+		case '<', '>', ':', '"', '/', '\\', '|', '?', '*':
+			return true
+		}
+	}
+	return false
 }
 
 // BuildTree links folders to parents and assigns unique sibling paths.
@@ -146,12 +163,14 @@ func assignAll(roots []*Node) {
 // assignPaths gives every sibling a unique path segment.
 func assignPaths(siblings []*Node, prefix string) {
 	counts := make(map[string]int, len(siblings))
-	for _, n := range siblings {
-		counts[SanitizeName(n.Name, 80)]++
+	bases := make([]string, len(siblings))
+	for i, n := range siblings {
+		bases[i] = SanitizeName(n.Name, 80)
+		counts[bases[i]]++
 	}
 	used := make(map[string]bool, len(siblings))
-	for _, n := range siblings {
-		base := SanitizeName(n.Name, 80)
+	for i, n := range siblings {
+		base := bases[i]
 		if counts[base] > 1 {
 			base = fmt.Sprintf("%s (%s)", base, n.ID)
 		}

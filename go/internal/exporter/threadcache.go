@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"mexporter/internal/fsutil"
@@ -45,6 +46,7 @@ type threadCacheFile struct {
 // fingerprint (length + newest message) is unchanged; edits that keep both
 // unchanged are not detected.
 type threadCache struct {
+	mu      sync.Mutex
 	path    string
 	entries map[string]threadCacheEntry
 	dirty   bool
@@ -111,6 +113,8 @@ func (c *threadCache) lookup(t mailapi.Thread) ([]mailapi.Message, bool) {
 	if c == nil || t.ID == "" || t.Length <= 1 {
 		return nil, false
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	e, ok := c.entries[t.ID]
 	if !ok || e.Length != t.Length || e.Last != threadLast(t) {
 		return nil, false
@@ -134,6 +138,8 @@ func (c *threadCache) store(t mailapi.Thread, msgs []mailapi.Message, partial bo
 	if len(msgs) > maxThreadCachePerThread {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.entries[t.ID] = threadCacheEntry{
 		Length:   t.Length,
 		Last:     threadLast(t),
@@ -146,7 +152,12 @@ func (c *threadCache) store(t mailapi.Thread, msgs []mailapi.Message, partial bo
 // save writes the cache atomically. Errors are logged, never returned: losing
 // the cache only costs time on the next run.
 func (c *threadCache) save() {
-	if c == nil || !c.dirty || c.path == "" {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.dirty || c.path == "" {
 		return
 	}
 	c.evictTo(maxThreadCacheEntries)

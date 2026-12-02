@@ -6,6 +6,7 @@ package fsutil
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -29,6 +30,44 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	SyncDir(dir)
+	return nil
+}
+
+// WriteStreamAtomic writes a file atomically from a stream: the callback writes
+// into a temp sibling in the same directory, which is fsynced, renamed onto
+// path, and followed by a best-effort directory sync. A callback error removes
+// the temp file, so a rejected payload never replaces the destination.
+func WriteStreamAtomic(path string, perm os.FileMode, write func(io.Writer) error) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".part-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := write(tmp); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(name)
 		return err

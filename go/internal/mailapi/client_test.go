@@ -1,7 +1,10 @@
 package mailapi
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -178,7 +181,7 @@ func TestThreadMessages(t *testing.T) {
 	}
 }
 
-func TestDownloadRaw(t *testing.T) {
+func TestDownloadTo(t *testing.T) {
 	eml := []byte("Delivered-To: user@mail_ru_hosted_domain\r\nSubject: test\r\n\r\nbody\r\n" + strings.Repeat("x", 120))
 	client := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/messages/message/download" {
@@ -190,20 +193,41 @@ func TestDownloadRaw(t *testing.T) {
 		}
 		_, _ = w.Write(eml)
 	})
-	got, err := client.DownloadRaw(context.Background(), "m1", "0")
+	var buf bytes.Buffer
+	n, sum, err := client.DownloadTo(context.Background(), "m1", "0", &buf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != string(eml) {
+	if !bytes.Equal(buf.Bytes(), eml) {
 		t.Fatal("download bytes changed")
+	}
+	if n != int64(len(eml)) {
+		t.Fatalf("size = %d, want %d", n, len(eml))
+	}
+	want := sha256.Sum256(eml)
+	if sum != hex.EncodeToString(want[:]) {
+		t.Fatalf("sha256 = %s, want %x", sum, want)
 	}
 }
 
-func TestDownloadRawEnvelopeError(t *testing.T) {
+func TestDownloadToRejectsNonEML(t *testing.T) {
+	client := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("<!doctype html><html><body>sign in</body></html>"))
+	})
+	var buf bytes.Buffer
+	if _, _, err := client.DownloadTo(context.Background(), "m1", "0", &buf); !errors.Is(err, ErrNotEML) {
+		t.Fatalf("err = %v, want ErrNotEML", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("rejected payload was written: %q", buf.String())
+	}
+}
+
+func TestDownloadToEnvelopeError(t *testing.T) {
 	client := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"status":403,"body":{}}`))
 	})
-	if _, err := client.DownloadRaw(context.Background(), "m1", "0"); !errors.Is(err, ErrAuth) {
+	if _, _, err := client.DownloadTo(context.Background(), "m1", "0", &bytes.Buffer{}); !errors.Is(err, ErrAuth) {
 		t.Fatalf("err = %v", err)
 	}
 }

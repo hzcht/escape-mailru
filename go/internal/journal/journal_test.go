@@ -1,6 +1,7 @@
 package journal
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -534,5 +536,125 @@ func TestMaxDateUnix(t *testing.T) {
 	}
 	if max != want.Unix() {
 		t.Fatalf("max = %d, want %d", max, want.Unix())
+	}
+}
+
+// TestSnapshotSkipsJSONLReplay rewrites the log in place without changing its
+// size: a load that replays it would pick the new subject, a load that trusts
+// the snapshot keeps the old one.
+func TestSnapshotSkipsJSONLReplay(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Record(context.Background(), Entry{
+		MessageID: "m1", Status: StatusDownloaded, Subject: "aaaa", Dest: "a.eml", Size: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(dir, jsonlName)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapped := bytes.Replace(raw, []byte("aaaa"), []byte("bbbb"), 1)
+	if len(swapped) != len(raw) {
+		t.Fatalf("replacement changed the size: %d -> %d", len(raw), len(swapped))
+	}
+	if err := os.WriteFile(path, swapped, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got, ok := reopened.Status("m1")
+	if !ok {
+		t.Fatal("entry lost")
+	}
+	if got.Subject != "aaaa" {
+		t.Fatalf("subject = %q; the log was replayed despite the matching snapshot", got.Subject)
+	}
+}
+
+func TestSnapshotReplaysAppendedEntries(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Record(context.Background(), Entry{MessageID: "m1", Status: StatusDownloaded}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A crash between the file write and the journal close leaves an extra line.
+	f, err := os.OpenFile(filepath.Join(dir, jsonlName), os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 -- test file inside the journal dir.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"id":"m2","status":"downloaded"}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if _, ok := reopened.Status("m2"); !ok {
+		t.Fatal("appended entry was not replayed")
+	}
+}
+
+func TestRecordConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 64
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			e := Entry{MessageID: fmt.Sprintf("m%03d", i), Status: StatusDownloaded, Size: 1}
+			if err := j.Record(context.Background(), e); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("record: %v", err)
+	}
+	if got := j.Stats().Total; got != n {
+		t.Fatalf("total = %d, want %d", got, n)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if got := reopened.Stats().Total; got != n {
+		t.Fatalf("reopened total = %d, want %d", got, n)
 	}
 }

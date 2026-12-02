@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"mexporter/internal/fsutil"
 	"mexporter/internal/layout"
@@ -38,6 +39,7 @@ func (s *Service) enumerateFolder(ctx context.Context, node *layout.Node, emit f
 		newThreads := 0
 		// Pinned rows sit above the sorted stream; handle them first so an
 		// incremental early stop below cannot skip them.
+		batch := make([]mailapi.Thread, 0, len(body.Pinned.Messages)+len(body.Threads))
 		if offset == 0 {
 			for _, t := range body.Pinned.Messages {
 				if t.ID == "" {
@@ -48,12 +50,7 @@ func (s *Service) enumerateFolder(ctx context.Context, node *layout.Node, emit f
 				}
 				seenThreads[t.ID] = struct{}{}
 				newThreads++
-				if err := s.handleThread(ctx, t, node, folderID, seenThreads, emit, &stats); err != nil {
-					if errors.Is(err, errLimitReached) {
-						return stats, nil
-					}
-					return stats, err
-				}
+				batch = append(batch, t)
 			}
 		}
 
@@ -68,12 +65,14 @@ func (s *Service) enumerateFolder(ctx context.Context, node *layout.Node, emit f
 			}
 			seenThreads[t.ID] = struct{}{}
 			newThreads++
-			if err := s.handleThread(ctx, t, node, folderID, seenThreads, emit, &stats); err != nil {
-				if errors.Is(err, errLimitReached) {
-					return stats, nil
-				}
-				return stats, err
+			batch = append(batch, t)
+		}
+
+		if err := s.handleThreads(ctx, batch, node, folderID, emit, &stats); err != nil {
+			if errors.Is(err, errLimitReached) {
+				return stats, nil
 			}
+			return stats, err
 		}
 
 		stale = nextStale(stale, newThreads)
@@ -105,23 +104,132 @@ func (s *Service) enumerateFolder(ctx context.Context, node *layout.Node, emit f
 	return stats, nil
 }
 
-// handleThread expands one thread and emits its filtered messages. The thread
-// is marked seen by the caller before expansion, so a failed expansion is not
-// retried within the same run but is left for the next one.
-func (s *Service) handleThread(ctx context.Context, t mailapi.Thread, node *layout.Node, folderID string, seen map[string]struct{}, emit func(job) error, stats *enumStats) error {
-	msgs, failed, partial, err := s.resolveThread(ctx, t)
+// threadExpansion is the outcome of expanding one thread row.
+type threadExpansion struct {
+	msgs    []mailapi.Message
+	failed  bool
+	partial bool
+}
+
+// maxThreadWorkers caps concurrent thread expansions: the API is shared and
+// more parallel requests only add rate-limit pressure.
+const maxThreadWorkers = 4
+
+// threadWorkers is the expansion width for this run.
+func (s *Service) threadWorkers() int {
+	n := s.opts.Workers
+	if n > maxThreadWorkers {
+		n = maxThreadWorkers
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+// handleThreads expands a page of threads and emits their messages in page
+// order. Expansion is network-bound, so a small pool runs it while the
+// download workers are idle.
+func (s *Service) handleThreads(ctx context.Context, threads []mailapi.Thread, node *layout.Node, folderID string, emit func(job) error, stats *enumStats) error {
+	if len(threads) == 0 {
+		return nil
+	}
+	expansions, err := s.expandThreads(ctx, threads)
 	if err != nil {
 		return err
 	}
-	if failed {
-		stats.ThreadsFailed++
-		s.logf("thread %s: expansion failed; it will be retried on the next run", t.ID)
-		return nil
+	for i, t := range threads {
+		exp := expansions[i]
+		if exp.failed {
+			stats.ThreadsFailed++
+			s.logf("thread %s: expansion failed; it will be retried on the next run", t.ID)
+			continue
+		}
+		if exp.partial {
+			stats.ThreadsPartial++
+			s.logf("thread %s: expanded %d of %d messages; exporting what the API returned", t.ID, len(exp.msgs), t.Length)
+		}
+		if err := s.emitMessages(exp.msgs, node, folderID, emit); err != nil {
+			return err
+		}
 	}
-	if partial {
-		stats.ThreadsPartial++
-		s.logf("thread %s: expanded %d of %d messages; exporting what the API returned", t.ID, len(msgs), t.Length)
+	return nil
+}
+
+// expandThreads resolves a batch of threads concurrently. Results keep the
+// input order, so pagination stays ascending regardless of completion order.
+func (s *Service) expandThreads(ctx context.Context, threads []mailapi.Thread) ([]threadExpansion, error) {
+	results := make([]threadExpansion, len(threads))
+	workers := s.threadWorkers()
+	if workers > len(threads) {
+		workers = len(threads)
 	}
+	if workers <= 1 {
+		for i, t := range threads {
+			msgs, failed, partial, err := s.resolveThread(ctx, t)
+			if err != nil {
+				return nil, err
+			}
+			results[i] = threadExpansion{msgs: msgs, failed: failed, partial: partial}
+		}
+		return results, nil
+	}
+
+	var (
+		wg       sync.WaitGroup
+		once     sync.Once
+		firstErr error
+	)
+	abort := make(chan struct{})
+	fail := func(err error) {
+		once.Do(func() {
+			firstErr = err
+			close(abort)
+		})
+	}
+	next := make(chan int)
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() { // Lifecycle: exits when next closes; joined by wg.Wait.
+			defer wg.Done()
+			for i := range next {
+				select {
+				case <-abort:
+					continue
+				default:
+				}
+				msgs, failed, partial, err := s.resolveThread(ctx, threads[i])
+				if err != nil {
+					fail(err)
+					continue
+				}
+				results[i] = threadExpansion{msgs: msgs, failed: failed, partial: partial}
+			}
+		}()
+	}
+feed:
+	for i := range threads {
+		select {
+		case next <- i:
+		case <-abort:
+			break feed
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(next)
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+// emitMessages filters one expanded thread and sends its messages to the pool.
+func (s *Service) emitMessages(msgs []mailapi.Message, node *layout.Node, folderID string, emit func(job) error) error {
 	for _, m := range msgs {
 		if m.ID == "" {
 			continue
