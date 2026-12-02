@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"mexporter/internal/fsutil"
 )
 
 const (
@@ -336,7 +338,7 @@ func (c *Client) retry(ctx context.Context, fn func() error) error {
 		if attempt == maxRetries {
 			break
 		}
-		if err := sleepCtx(ctx, jitter(retryPause(err, backoff))); err != nil {
+		if err := fsutil.SleepCtx(ctx, jitter(retryPause(err, backoff))); err != nil {
 			return err
 		}
 		backoff *= retryFactor
@@ -381,20 +383,6 @@ func jitter(d time.Duration) time.Duration {
 		return d
 	}
 	return d - time.Duration(delta) + time.Duration(rand.Int64N(delta*2+1))
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 // listParams builds the shared threads/status/smart query.

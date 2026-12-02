@@ -16,22 +16,23 @@ import (
 	"sync/atomic"
 	"time"
 
+	"mexporter/internal/fsutil"
 	"mexporter/internal/journal"
 	"mexporter/internal/layout"
 	"mexporter/internal/mailapi"
 )
 
 const (
-	pagePause            = 120 * time.Millisecond
-	maxEnumerationOffset = 2_000_000
-	maxStalePages        = 2
-	backoffFactor        = 3
-	maxAttempts          = 3
-	journalWriteTimeout  = 10 * time.Second
-	maxWorkers           = 32
-	maxPageSize          = 500
-	defaultProgress      = 5 * time.Second
-	defaultRetryBackoff  = time.Second
+	pagePause                   = 120 * time.Millisecond
+	defaultMaxEnumerationOffset = 2_000_000
+	maxStalePages               = 2
+	backoffFactor               = 3
+	maxAttempts                 = 3
+	journalWriteTimeout         = 10 * time.Second
+	maxWorkers                  = 32
+	maxPageSize                 = 500
+	defaultProgress             = 5 * time.Second
+	defaultRetryBackoff         = time.Second
 )
 
 // ErrJournal marks a journal write failure: the run must stop instead of
@@ -65,6 +66,19 @@ type Options struct {
 	// ProgressInterval and RetryFirstBackoff are configurable for tests.
 	ProgressInterval  time.Duration
 	RetryFirstBackoff time.Duration
+	// Since and Until bound the export by message date (unix seconds; 0
+	// disables the bound). From and Subject are case-insensitive substring
+	// filters against the sender and subject.
+	Since   int64
+	Until   int64
+	From    string
+	Subject string
+	// Incremental enumerates newest-first and stops at the first thread older
+	// than Since, so a scheduled run only walks the newest messages.
+	Incremental bool
+	// MaxEnumerationOffset caps the enumeration offset per folder (0 uses the
+	// built-in default). Very large mailboxes can raise it.
+	MaxEnumerationOffset int
 }
 
 // FolderSummary reports one folder after a run.
@@ -145,6 +159,9 @@ func New(api API, j *journal.Journal, opts Options) *Service {
 	if opts.RetryFirstBackoff <= 0 {
 		opts.RetryFirstBackoff = defaultRetryBackoff
 	}
+	if opts.MaxEnumerationOffset <= 0 {
+		opts.MaxEnumerationOffset = defaultMaxEnumerationOffset
+	}
 	return &Service{api: api, journal: j, opts: opts, seen: map[string]struct{}{}}
 }
 
@@ -162,11 +179,23 @@ func (s *Service) Run(ctx context.Context, nodes []*layout.Node) (Summary, error
 	// Closed by Run after the progress goroutine is created.
 	defer func() { close(stop); progressWG.Wait() }()
 
-	if !s.opts.DryRun {
-		cleanupPartFiles(s.opts.AccountDir)
-	}
-
 	selected := s.selectedSet()
+	if !s.opts.DryRun {
+		// Sweep only the account root and the folders we will write to this
+		// run: a full tree walk is slow on mailboxes with hundreds of
+		// thousands of files, and stale .part-* files elsewhere are harmless
+		// (unique temp names never collide with real destinations).
+		dirs := []string{s.opts.AccountDir}
+		for _, node := range nodes {
+			if len(selected) > 0 && !selected[node.ID.String()] {
+				continue
+			}
+			dirs = append(dirs, filepath.Join(s.opts.AccountDir, filepath.FromSlash(node.Path)))
+		}
+		for _, d := range dirs {
+			cleanupPartFiles(d)
+		}
+	}
 	var out []FolderSummary
 	for _, node := range nodes {
 		if err := ctx.Err(); err != nil {
@@ -343,7 +372,7 @@ func (s *Service) waitRateLimit(ctx context.Context) error {
 		if d <= 0 {
 			return ctx.Err()
 		}
-		if err := sleepCtx(ctx, d); err != nil {
+		if err := fsutil.SleepCtx(ctx, d); err != nil {
 			return err
 		}
 	}
@@ -440,11 +469,12 @@ func (s *Service) logf(format string, args ...any) {
 	}
 }
 
-// progressLoop prints throughput every few seconds.
+// progressLoop prints throughput and an ETA every few seconds.
 func (s *Service) progressLoop(ctx context.Context, stop <-chan struct{}) {
 	ticker := time.NewTicker(s.opts.ProgressInterval)
 	defer ticker.Stop()
 	var lastBytes int64
+	var lastDone int64
 	last := time.Now()
 	for {
 		select {
@@ -454,13 +484,40 @@ func (s *Service) progressLoop(ctx context.Context, stop <-chan struct{}) {
 			return
 		case now := <-ticker.C:
 			b := s.bytes.Load()
-			speed := float64(b-lastBytes) / 1024 / now.Sub(last).Seconds()
+			done := s.downloaded.Load() + s.failed.Load() + s.skipped.Load()
+			dt := now.Sub(last).Seconds()
+			speed := float64(b-lastBytes) / 1024 / dt
+			doneRate := float64(done-lastDone) / dt
 			lastBytes, last = b, now
+			lastDone = done
 			cur, _ := s.current.Load().(string)
-			fmt.Fprintf(s.opts.Progress, "\r[%s] %s | ok=%d fail=%d skip=%d | %.1f MB | %.0f KB/s   ",
-				now.Format("15:04:05"), truncateRunes(cur, 40), s.downloaded.Load(), s.failed.Load(),
-				s.skipped.Load(), float64(b)/1024/1024, speed)
+			found := s.found.Load()
+			progress := fmt.Sprintf("%d", done)
+			if found > 0 {
+				progress = fmt.Sprintf("%d/%d", done, found)
+			}
+			fmt.Fprintf(s.opts.Progress, "\r[%s] %s | %s ok=%d fail=%d skip=%d | %.1f MB | %.0f KB/s | ETA %s   ",
+				now.Format("15:04:05"), truncateRunes(cur, 40), progress,
+				s.downloaded.Load(), s.failed.Load(), s.skipped.Load(),
+				float64(b)/1024/1024, speed, formatETA(found-done, doneRate))
 		}
+	}
+}
+
+// formatETA renders a human-readable remaining-time estimate, or "-" when it
+// cannot be computed (unknown total or zero throughput).
+func formatETA(remaining int64, rate float64) string {
+	if remaining <= 0 || rate <= 0 {
+		return "-"
+	}
+	d := time.Duration(float64(remaining) / rate * float64(time.Second))
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+	default:
+		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
 	}
 }
 

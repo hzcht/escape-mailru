@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"mexporter/internal/fsutil"
 	"mexporter/internal/journal"
 	"mexporter/internal/layout"
 	"mexporter/internal/mailapi"
@@ -381,7 +382,7 @@ func TestDownloadJobWriteError(t *testing.T) {
 
 func TestWriteFileAtomicMissingDir(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "x.eml")
-	if err := writeFileAtomic(path, []byte("data")); err == nil {
+	if err := fsutil.WriteFileAtomic(path, []byte("data"), 0o644); err == nil {
 		t.Fatal("expected error")
 	}
 }
@@ -468,5 +469,75 @@ func TestRecordReportsJournalError(t *testing.T) {
 	}
 	if err := s.recordFailure(jctx, job{messageID: "m2"}, "m2.eml", errors.New("boom")); !errors.Is(err, journal.ErrClosed) {
 		t.Fatalf("recordFailure err = %v", err)
+	}
+}
+
+func TestMatchesFilter(t *testing.T) {
+	s := New(newFake(), nil, Options{Since: 100, Until: 300, From: "alice", Subject: "report"})
+	mk := func(date int64, name, email, subj string) mailapi.Message {
+		return mailapi.Message{
+			ID: "m", Date: date, Subject: subj,
+			Correspondents: mailapi.Correspondents{From: []mailapi.Correspondent{{Name: name, Email: email}}},
+		}
+	}
+	if !s.matchesFilter(mk(200, "Alice", "alice@example.test", "Quarterly report")) {
+		t.Fatal("matching message rejected")
+	}
+	if s.matchesFilter(mk(50, "Alice", "alice@example.test", "report")) {
+		t.Fatal("too-old message accepted")
+	}
+	if s.matchesFilter(mk(400, "Alice", "alice@example.test", "report")) {
+		t.Fatal("too-new message accepted")
+	}
+	if s.matchesFilter(mk(200, "Bob", "bob@example.test", "report")) {
+		t.Fatal("wrong sender accepted")
+	}
+	if s.matchesFilter(mk(200, "Alice", "alice@example.test", "other")) {
+		t.Fatal("wrong subject accepted")
+	}
+}
+
+func TestIncrementalStopsAtOldThread(t *testing.T) {
+	account := t.TempDir()
+	j, err := journal.Open(filepath.Join(account, "journal"), "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	f := newFake()
+	f.pages["0"] = map[int][]mailapi.Thread{
+		0: {{ID: "t1", Length: 1, Last: "m1", Folder: "0", Subject: "new", Date: 200}},
+		1: {{ID: "t2", Length: 1, Last: "m2", Folder: "0", Subject: "old", Date: 100}},
+	}
+	f.data["m1"] = []byte(validEml)
+	f.data["m2"] = []byte(validEml)
+	s := New(f, j, Options{AccountDir: account, Workers: 1, PageSize: 1, Incremental: true, Since: 150})
+	sum, err := s.Run(context.Background(), []*layout.Node{node("0", "Inbox", 2)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Found != 1 || sum.Downloaded != 1 {
+		t.Fatalf("summary = %+v", sum)
+	}
+	if _, ok := j.Status("m2"); ok {
+		t.Fatal("old message must not be downloaded")
+	}
+}
+
+func TestFormatETA(t *testing.T) {
+	if got := formatETA(0, 10); got != "-" {
+		t.Fatalf("zero remaining = %q", got)
+	}
+	if got := formatETA(10, 0); got != "-" {
+		t.Fatalf("zero rate = %q", got)
+	}
+	if got := formatETA(30, 1); got != "30s" {
+		t.Fatalf("seconds = %q", got)
+	}
+	if got := formatETA(120, 1); got != "2m00s" {
+		t.Fatalf("minutes = %q", got)
+	}
+	if got := formatETA(7200, 1); got != "2h00m" {
+		t.Fatalf("hours = %q", got)
 	}
 }

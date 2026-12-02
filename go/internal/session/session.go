@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"mexporter/internal/fsutil"
 )
 
 // Cookie is one browser cookie from the exported session.
@@ -22,12 +24,17 @@ type Cookie struct {
 	Expires float64 `json:"expires"`
 }
 
+// Version is the current session schema version. Old session files lack the
+// field and are still accepted (version 0).
+const Version = 1
+
 // Session holds the minimum state required to call the mail API.
 //
 // Token is the web-session token the current mail UI passes as "token" next
 // to the cookies; AccessToken is the older query credential. A session carries
 // whichever one the account uses.
 type Session struct {
+	Version     int      `json:"version"`
 	Email       string   `json:"email"`
 	AccessToken string   `json:"access_token"`
 	Token       string   `json:"token"`
@@ -82,33 +89,14 @@ func Save(path string, s Session) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("REQ-EXPORT-010: create session dir: %w", err)
 	}
+	s.Version = Version
 	raw, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return fmt.Errorf("REQ-EXPORT-010: encode session: %w", err)
 	}
 	raw = append(raw, '\n')
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".session-*.tmp")
-	if err != nil {
-		return fmt.Errorf("REQ-EXPORT-010: create session temp: %w", err)
-	}
-	name := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		os.Remove(name)
-		return fmt.Errorf("REQ-EXPORT-010: chmod session temp: %w", err)
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
-		os.Remove(name)
+	if err := fsutil.WriteFileAtomic(path, raw, 0o600); err != nil {
 		return fmt.Errorf("REQ-EXPORT-010: write session: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return fmt.Errorf("REQ-EXPORT-010: close session: %w", err)
-	}
-	if err := os.Rename(name, path); err != nil {
-		os.Remove(name)
-		return fmt.Errorf("REQ-EXPORT-010: replace session: %w", err)
 	}
 	return nil
 }

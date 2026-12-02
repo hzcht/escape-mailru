@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
+	"strings"
 
+	"mexporter/internal/fsutil"
 	"mexporter/internal/layout"
 	"mexporter/internal/mailapi"
 )
@@ -22,66 +23,59 @@ func (s *Service) enumerateFolder(ctx context.Context, node *layout.Node, emit f
 	folderID := node.ID.String()
 	seenThreads := make(map[string]struct{})
 	stale := 0
-	for offset := 0; offset <= maxEnumerationOffset; {
-		body, err := s.api.ListPage(ctx, folderID, offset, s.opts.PageSize, mailapi.OrderAsc)
+	// Keep enumeration strictly ascending. Incremental only filters messages
+	// already covered by Since; it must not reverse pagination.
+	order := mailapi.OrderAsc
+	for offset := 0; offset <= s.opts.MaxEnumerationOffset; {
+		body, err := s.api.ListPage(ctx, folderID, offset, s.opts.PageSize, order)
 		if err != nil {
 			return stats, fmt.Errorf("REQ-EXPORT-001: list %q offset %d: %w", node.Path, offset, err)
 		}
-		threads := joinThreads(body)
-		if len(threads) == 0 {
+		if len(body.Threads) == 0 && len(body.Pinned.Messages) == 0 {
 			break
 		}
+
 		newThreads := 0
-		for _, t := range threads {
+		// Pinned rows sit above the sorted stream; handle them first so an
+		// incremental early stop below cannot skip them.
+		if offset == 0 {
+			for _, t := range body.Pinned.Messages {
+				if t.ID == "" {
+					continue
+				}
+				if _, ok := seenThreads[t.ID]; ok {
+					continue
+				}
+				seenThreads[t.ID] = struct{}{}
+				newThreads++
+				if err := s.handleThread(ctx, t, node, folderID, seenThreads, emit, &stats); err != nil {
+					if errors.Is(err, errLimitReached) {
+						return stats, nil
+					}
+					return stats, err
+				}
+			}
+		}
+
+		for _, t := range body.Threads {
 			if t.ID == "" {
 				continue // Collector pseudo-row for a whole folder.
 			}
+			// Keep scanning in ascending order; message-level Since filtering
+			// happens after thread expansion.
 			if _, ok := seenThreads[t.ID]; ok {
 				continue
 			}
 			seenThreads[t.ID] = struct{}{}
 			newThreads++
-			msgs, failed, partial, err := s.resolveThread(ctx, t)
-			if err != nil {
-				return stats, err
-			}
-			if failed {
-				stats.ThreadsFailed++
-				s.logf("thread %s: expansion failed; it will be retried on the next run", t.ID)
-				continue
-			}
-			if partial {
-				stats.ThreadsPartial++
-				s.logf("thread %s: expanded %d of %d messages; exporting what the API returned", t.ID, len(msgs), t.Length)
-			}
-			for _, m := range msgs {
-				if m.ID == "" {
-					continue
-				}
-				if _, ok := s.seen[m.ID]; ok {
-					continue
-				}
-				s.seen[m.ID] = struct{}{}
-				msgFolderID := m.Folder.String()
-				if msgFolderID == "" {
-					msgFolderID = folderID
-				}
-				err := emit(job{
-					messageID:  m.ID,
-					folderID:   msgFolderID,
-					folderPath: node.Path,
-					subject:    m.Subject,
-					sender:     m.Correspondents.Sender(),
-					dateUnix:   m.Date,
-				})
+			if err := s.handleThread(ctx, t, node, folderID, seenThreads, emit, &stats); err != nil {
 				if errors.Is(err, errLimitReached) {
 					return stats, nil
 				}
-				if err != nil {
-					return stats, err
-				}
+				return stats, err
 			}
 		}
+
 		stale = nextStale(stale, newThreads)
 		if stale >= maxStalePages {
 			stats.Truncated = true
@@ -96,7 +90,7 @@ func (s *Service) enumerateFolder(ctx context.Context, node *layout.Node, emit f
 		if body.ThreadsTotal > 0 && offset >= body.ThreadsTotal {
 			break
 		}
-		if offset > maxEnumerationOffset {
+		if offset > s.opts.MaxEnumerationOffset {
 			stats.Truncated = true
 			s.logf("folder %q: reached the enumeration offset limit at %d", node.Path, offset)
 			break
@@ -104,19 +98,86 @@ func (s *Service) enumerateFolder(ctx context.Context, node *layout.Node, emit f
 		if len(body.Threads) < s.opts.PageSize && len(body.Pinned.Messages) == 0 {
 			break
 		}
-		if err := sleepCtx(ctx, pagePause); err != nil {
+		if err := fsutil.SleepCtx(ctx, pagePause); err != nil {
 			return stats, err
 		}
 	}
 	return stats, nil
 }
 
-// joinThreads merges regular and pinned rows without mutating the response.
-func joinThreads(body *mailapi.ListBody) []mailapi.Thread {
-	threads := make([]mailapi.Thread, 0, len(body.Threads)+len(body.Pinned.Messages))
-	threads = append(threads, body.Threads...)
-	threads = append(threads, body.Pinned.Messages...)
-	return threads
+// handleThread expands one thread and emits its filtered messages. The thread
+// is marked seen by the caller before expansion, so a failed expansion is not
+// retried within the same run but is left for the next one.
+func (s *Service) handleThread(ctx context.Context, t mailapi.Thread, node *layout.Node, folderID string, seen map[string]struct{}, emit func(job) error, stats *enumStats) error {
+	msgs, failed, partial, err := s.resolveThread(ctx, t)
+	if err != nil {
+		return err
+	}
+	if failed {
+		stats.ThreadsFailed++
+		s.logf("thread %s: expansion failed; it will be retried on the next run", t.ID)
+		return nil
+	}
+	if partial {
+		stats.ThreadsPartial++
+		s.logf("thread %s: expanded %d of %d messages; exporting what the API returned", t.ID, len(msgs), t.Length)
+	}
+	for _, m := range msgs {
+		if m.ID == "" {
+			continue
+		}
+		if _, ok := s.seen[m.ID]; ok {
+			continue
+		}
+		if !s.matchesFilter(m) {
+			continue
+		}
+		s.seen[m.ID] = struct{}{}
+		msgFolderID := m.Folder.String()
+		if msgFolderID == "" {
+			msgFolderID = folderID
+		}
+		if err := emit(job{
+			messageID:  m.ID,
+			folderID:   msgFolderID,
+			folderPath: node.Path,
+			subject:    m.Subject,
+			sender:     m.Correspondents.Sender(),
+			dateUnix:   m.Date,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// matchesFilter applies the run's date and text filters to one message.
+func (s *Service) matchesFilter(m mailapi.Message) bool {
+	if s.opts.Since > 0 && m.Date < s.opts.Since {
+		return false
+	}
+	if s.opts.Until > 0 && m.Date > s.opts.Until {
+		return false
+	}
+	if s.opts.From != "" && !matchesSender(m.Correspondents, s.opts.From) {
+		return false
+	}
+	if s.opts.Subject != "" && !strings.Contains(strings.ToLower(m.Subject), strings.ToLower(s.opts.Subject)) {
+		return false
+	}
+	return true
+}
+
+// matchesSender reports whether any sender matches want (case-insensitive
+// substring against name or address).
+func matchesSender(c mailapi.Correspondents, want string) bool {
+	want = strings.ToLower(strings.TrimSpace(want))
+	for _, from := range c.From {
+		if strings.Contains(strings.ToLower(from.Email), want) || strings.Contains(strings.ToLower(from.Name), want) {
+			return true
+		}
+	}
+	return false
 }
 
 // nextStale increments the stale counter when a page adds no threads.
@@ -169,19 +230,4 @@ func fallbackMessage(t mailapi.Thread, id string) []mailapi.Message {
 		Folder:         t.Folder,
 		Correspondents: t.Correspondents,
 	}}
-}
-
-// sleepCtx waits for d or until the context ends.
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }

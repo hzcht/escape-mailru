@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"mexporter/internal/fsutil"
 	"mexporter/internal/journal"
 	"mexporter/internal/layout"
 	"mexporter/internal/mailapi"
@@ -67,7 +68,7 @@ func (s *Service) worker(ctx context.Context, j job, res *downloadResult, mu *sy
 			s.logf("OK %s (%d bytes)", j.messageID, size)
 		}
 	}
-	if err := sleepCtx(ctx, s.opts.Delay); err != nil {
+	if err := fsutil.SleepCtx(ctx, s.opts.Delay); err != nil {
 		return
 	}
 }
@@ -94,7 +95,7 @@ func (s *Service) downloadJob(ctx context.Context, j job) (string, int64, string
 	if err != nil {
 		return rel, 0, "", err
 	}
-	if err := writeFileAtomic(dest, data); err != nil {
+	if err := fsutil.WriteFileAtomic(dest, data, 0o644); err != nil {
 		return rel, 0, "", fmt.Errorf("REQ-EXPORT-002: write %s: %w", rel, err)
 	}
 	st, err := os.Stat(dest)
@@ -128,7 +129,7 @@ func (s *Service) fetch(ctx context.Context, j job) ([]byte, error) {
 		if attempt == maxAttempts {
 			break
 		}
-		if err := sleepCtx(ctx, backoff); err != nil {
+		if err := fsutil.SleepCtx(ctx, backoff); err != nil {
 			return nil, err
 		}
 		backoff *= backoffFactor
@@ -191,45 +192,7 @@ func formatDate(ts int64) string {
 	return time.Unix(ts, 0).Format(time.RFC3339)
 }
 
-// writeFileAtomic writes data to a temporary sibling and renames it.
-func writeFileAtomic(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".part-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()     // NOERR: the temp file is removed below.
-		os.Remove(name) // NOERR: best-effort cleanup.
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()     // NOERR: the temp file is removed below.
-		os.Remove(name) // NOERR: best-effort cleanup.
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name) // NOERR: best-effort cleanup.
-		return err
-	}
-	if err := os.Rename(name, path); err != nil {
-		os.Remove(name) // NOERR: best-effort cleanup.
-		return err
-	}
-	syncDir(filepath.Dir(path))
-	return nil
-}
-
-// syncDir flushes a directory entry after a rename. Best-effort: not every
-// platform supports directory fsync.
-func syncDir(dir string) {
-	d, err := os.Open(dir)
-	if err != nil {
-		return
-	}
-	_ = d.Sync()
-	_ = d.Close()
-}
+// Atomic writes and directory syncs live in internal/fsutil.
 
 // cleanupPartFiles removes stale temporary files left by an interrupted write.
 func cleanupPartFiles(root string) {

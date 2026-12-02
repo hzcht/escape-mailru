@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"mexporter/internal/fsutil"
 )
 
 // Message statuses.
@@ -275,6 +277,30 @@ func (j *Journal) Status(messageID string) (Entry, bool) {
 	return *e, true
 }
 
+// MaxDateUnix returns the largest message Date among downloaded entries, in
+// unix seconds. The boolean is false when no downloaded entry carries a
+// parseable date. It powers the incremental export's high-water mark.
+func (j *Journal) MaxDateUnix() (int64, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var max int64
+	found := false
+	for _, e := range j.entries {
+		if e.Status != StatusDownloaded || e.Date == "" {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339, e.Date)
+		if err != nil {
+			continue
+		}
+		if !found || ts.Unix() > max {
+			max = ts.Unix()
+			found = true
+		}
+	}
+	return max, found
+}
+
 // Record stores an entry and appends it to the log. The JSONL line is written
 // and synced before the in-memory index is updated, so a failed write cannot
 // leave a false "downloaded" entry behind.
@@ -367,43 +393,7 @@ func (j *Journal) save(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("REQ-EXPORT-003: encode snapshot: %w", err)
 	}
-	return writeFileSync(filepath.Join(j.dir, snapshotName), raw)
-}
-
-// writeFileSync atomically replaces path and syncs both the file and its
-// directory, so a crash cannot leave a half-written snapshot.
-func writeFileSync(path string, raw []byte) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-	if err != nil {
-		return fmt.Errorf("REQ-EXPORT-003: write snapshot: %w", err)
-	}
-	if _, err := f.Write(raw); err != nil {
-		f.Close() // NOERR: already failing.
-		return fmt.Errorf("REQ-EXPORT-003: write snapshot: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		f.Close() // NOERR: already failing.
-		return fmt.Errorf("REQ-EXPORT-003: sync snapshot: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("REQ-EXPORT-003: close snapshot: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("REQ-EXPORT-003: replace snapshot: %w", err)
-	}
-	syncDir(filepath.Dir(path))
-	return nil
-}
-
-// syncDir is best-effort: directory fsync is not supported everywhere.
-func syncDir(dir string) {
-	d, err := os.Open(dir)
-	if err != nil {
-		return
-	}
-	defer d.Close() // NOERR: read-only close.
-	_ = d.Sync()
+	return fsutil.WriteFileAtomic(filepath.Join(j.dir, snapshotName), raw, 0o644)
 }
 
 // Save writes a full snapshot.
@@ -551,14 +541,12 @@ func (j *Journal) Verify(accountDir string, full bool) (VerifyReport, error) {
 			if e.SHA256 == "" {
 				rep.NoHash++
 			} else {
-				raw, readErr := os.ReadFile(path)
+				got, readErr := sha256File(path)
 				if readErr != nil {
 					bad = true
 					rep.Unreadable++
 					addIssue("read", readErr.Error())
 				} else {
-					sum := sha256.Sum256(raw)
-					got := hex.EncodeToString(sum[:])
 					if !strings.EqualFold(got, e.SHA256) {
 						bad = true
 						rep.HashMismatch++
@@ -572,6 +560,23 @@ func (j *Journal) Verify(accountDir string, full bool) (VerifyReport, error) {
 		}
 	}
 	return rep, nil
+}
+
+// sha256File streams a file through SHA-256 without loading it into memory.
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // Close writes the final snapshot, then flushes and closes the log.

@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"mexporter/internal/fsutil"
 )
 
 const (
@@ -95,23 +97,8 @@ func Save(path string, c Config, now time.Time) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("REQ-EXPORT-006: create config dir: %w", err)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".mexporter-*.tmp")
-	if err != nil {
-		return fmt.Errorf("REQ-EXPORT-006: create config temp: %w", err)
-	}
-	name := tmp.Name()
-	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
-		os.Remove(name)
+	if err := fsutil.WriteFileAtomic(path, raw, 0o644); err != nil {
 		return fmt.Errorf("REQ-EXPORT-006: write config: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return fmt.Errorf("REQ-EXPORT-006: close config: %w", err)
-	}
-	if err := os.Rename(name, path); err != nil {
-		os.Remove(name)
-		return fmt.Errorf("REQ-EXPORT-006: replace config: %w", err)
 	}
 	return nil
 }

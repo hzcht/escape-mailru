@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"mexporter/internal/fsutil"
 	"mexporter/internal/layout"
 )
 
@@ -37,7 +38,7 @@ func WriteManifest(accountDir string, nodes []*layout.Node) error {
 	}
 	raw = append(raw, '\n')
 	dest := filepath.Join(accountDir, "folders.json")
-	if err := writeFileAtomic(dest, raw); err != nil {
+	if err := fsutil.WriteFileAtomic(dest, raw, 0o644); err != nil {
 		return fmt.Errorf("REQ-EXPORT-005: write manifest: %w", err)
 	}
 	return nil

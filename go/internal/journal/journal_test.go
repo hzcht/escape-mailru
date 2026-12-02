@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRecordStatsAndResume(t *testing.T) {
@@ -480,5 +481,39 @@ func TestRecordOnReadOnlyJournal(t *testing.T) {
 	defer ro.Close()
 	if err := ro.Record(context.Background(), Entry{MessageID: "m2", Status: StatusDownloaded}); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("record = %v, want ErrReadOnly", err)
+	}
+}
+
+func TestMaxDateUnix(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if _, ok := j.MaxDateUnix(); ok {
+		t.Fatal("empty journal must report no date")
+	}
+	entries := []Entry{
+		{MessageID: "a", Status: StatusDownloaded, Date: "2026-11-19T10:00:00Z"},
+		{MessageID: "b", Status: StatusDownloaded, Date: "2026-11-20T10:00:00Z"},
+		{MessageID: "c", Status: StatusFailed, Date: "2026-11-21T10:00:00Z"},
+		{MessageID: "d", Status: StatusDownloaded, Date: "not-a-date"},
+	}
+	for _, e := range entries {
+		if err := j.Record(context.Background(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	max, ok := j.MaxDateUnix()
+	if !ok {
+		t.Fatal("expected a date")
+	}
+	want, err := time.Parse(time.RFC3339, "2026-11-20T10:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if max != want.Unix() {
+		t.Fatalf("max = %d, want %d", max, want.Unix())
 	}
 }

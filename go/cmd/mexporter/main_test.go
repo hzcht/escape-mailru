@@ -693,3 +693,95 @@ func TestQuietSuppressesInfoButNotFatal(t *testing.T) {
 		t.Fatalf("stderr = %q", out)
 	}
 }
+
+func TestApplyEnvOverrides(t *testing.T) {
+	t.Setenv("MEXPORTER_OUT", "env-out")
+	t.Setenv("MEXPORTER_WORKERS", "7")
+	t.Setenv("MEXPORTER_LIMIT", "9")
+	t.Setenv("MEXPORTER_DELAY", "250ms")
+	t.Setenv("MEXPORTER_FOLDERS", "0,2")
+	fl, err := parseFlags(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fl.outDir != "env-out" || fl.workers != 7 || fl.limit != 9 || fl.delay != 250*time.Millisecond || fl.folderIDs != "0,2" {
+		t.Fatalf("flags = %+v", fl)
+	}
+}
+
+func TestApplyEnvOverridesFlagWins(t *testing.T) {
+	t.Setenv("MEXPORTER_WORKERS", "7")
+	fl, err := parseFlags([]string{"-workers", "3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fl.workers != 3 {
+		t.Fatalf("workers = %d, want explicit flag", fl.workers)
+	}
+}
+
+func TestApplyEnvOverridesBadInt(t *testing.T) {
+	t.Setenv("MEXPORTER_WORKERS", "not-a-number")
+	if _, err := parseFlags(nil); err == nil {
+		t.Fatal("expected error for invalid env integer")
+	}
+}
+
+func TestParseTimeFlag(t *testing.T) {
+	if got, err := parseTimeFlag(""); err != nil || got != 0 {
+		t.Fatalf("empty = %d, %v", got, err)
+	}
+	got, err := parseTimeFlag("2026-11-19T10:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := time.Parse(time.RFC3339, "2026-11-19T10:00:00Z")
+	if got != want.Unix() {
+		t.Fatalf("got %d, want %d", got, want.Unix())
+	}
+	if _, err := parseTimeFlag("bogus"); err == nil {
+		t.Fatal("expected error for invalid time")
+	}
+}
+
+func TestRunToMbox(t *testing.T) {
+	dir := t.TempDir()
+	accountDir := filepath.Join(dir, "user")
+	if err := os.MkdirAll(filepath.Join(accountDir, "Inbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("Delivered-To: user@example.com\r\nSubject: ok\r\n\r\nbody\r\n")
+	if err := os.WriteFile(filepath.Join(accountDir, "Inbox", "m1.eml"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	j, err := journal.Open(accountDir, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Record(context.Background(), journal.Entry{
+		Folder: "Inbox", FolderID: "0", MessageID: "m1", Status: journal.StatusDownloaded,
+		Dest: "Inbox/m1.eml", Size: int64(len(data)), Date: "2026-11-19T10:00:00Z", Sender: "a@b.c",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "mexporter.json")
+	cfg := config.Default()
+	cfg.Email = "user"
+	cfg.OutDir = dir
+	if err := config.Save(cfgPath, cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if code := runToMbox(cliFlags{configPath: cfgPath}); code != exitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	raw, err := os.ReadFile(filepath.Join(accountDir, "Inbox.mbox"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "From a@b.c ") || !strings.Contains(string(raw), "Subject: ok") {
+		t.Fatalf("mbox = %q", string(raw))
+	}
+}

@@ -255,6 +255,9 @@ func (w *wsConn) readLoop(handle func([]byte)) error {
 		}
 		switch opcode {
 		case 0x0: // continuation
+			if len(frag)+len(payload) > maxFrameSize {
+				return fmt.Errorf("cdp: fragmented message exceeds %d bytes", maxFrameSize)
+			}
 			frag = append(frag, payload...)
 			if fin {
 				if handle != nil {
@@ -264,6 +267,9 @@ func (w *wsConn) readLoop(handle func([]byte)) error {
 			}
 		case 0x1, 0x2: // text, binary
 			if !fin {
+				if len(payload) > maxFrameSize {
+					return fmt.Errorf("cdp: fragmented message exceeds %d bytes", maxFrameSize)
+				}
 				frag = append(frag[:0], payload...)
 				continue
 			}
