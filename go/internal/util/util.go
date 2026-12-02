@@ -10,9 +10,9 @@ import (
 func HumanBytes(b int64) string {
 	neg := b < 0
 	// Convert to a magnitude before negating: -math.MinInt64 overflows.
-	u := uint64(b)
+	u := uint64(b) // #nosec G115 -- two's-complement magnitude; negatives are corrected below.
 	if neg {
-		u = uint64(-(b + 1)) + 1
+		u = uint64(-(b + 1)) + 1 // #nosec G115 -- b+1 cannot be MinInt64, so negation is safe.
 	}
 	prefix := ""
 	if neg {

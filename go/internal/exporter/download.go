@@ -83,7 +83,7 @@ func (s *Service) downloadJob(ctx context.Context, j job) (string, int64, string
 	}
 	name := layout.SafeFilenameLimit(j.dateUnix, j.subject, j.messageID, maxName)
 	dest := filepath.Join(dir, name)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
 		return "", 0, "", fmt.Errorf("REQ-EXPORT-001: create folder dir: %w", err)
 	}
 	rel, err := filepath.Rel(s.opts.AccountDir, dest)
@@ -201,7 +201,7 @@ func cleanupPartFiles(root string) {
 			return nil
 		}
 		if strings.HasPrefix(d.Name(), ".part-") {
-			_ = os.Remove(path)
+			_ = os.Remove(path) // #nosec G122 -- path is the WalkDir entry itself; only stale .part-* files match.
 		}
 		return nil
 	})

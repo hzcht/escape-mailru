@@ -47,7 +47,7 @@ func Default() Config {
 
 // Load reads a config file; a missing file returns Default.
 func Load(path string) (Config, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- path is the operator-supplied config file.
 	if err != nil {
 		if os.IsNotExist(err) {
 			return Default(), nil
@@ -94,7 +94,7 @@ func Save(path string, c Config, now time.Time) error {
 		return fmt.Errorf("REQ-EXPORT-006: encode config: %w", err)
 	}
 	raw = append(raw, '\n')
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return fmt.Errorf("REQ-EXPORT-006: create config dir: %w", err)
 	}
 	if err := fsutil.WriteFileAtomic(path, raw, 0o644); err != nil {

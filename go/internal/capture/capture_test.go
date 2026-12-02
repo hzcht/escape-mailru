@@ -1,7 +1,8 @@
-package main
+package capture
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -52,7 +53,7 @@ func TestCapturedAuthFromNetworkEvent(t *testing.T) {
 	if err := json.Unmarshal([]byte(event), &m); err != nil {
 		t.Fatal(err)
 	}
-	a := &capturedAuth{}
+	a := newCapturedAuth("", nil)
 	a.handle(m.Method, m.Params)
 	if a.token() != "tok" || a.mailbox() != "u@mail.ru" || a.csrf() != "csr" {
 		t.Fatalf("auth = %q, %q, %q", a.token(), a.mailbox(), a.csrf())
@@ -60,7 +61,7 @@ func TestCapturedAuthFromNetworkEvent(t *testing.T) {
 }
 
 func TestCapturedAuthIgnoresOtherMethods(t *testing.T) {
-	a := &capturedAuth{}
+	a := newCapturedAuth("", nil)
 	a.handle("Network.responseReceived", json.RawMessage(`{"request":{"url":"https://e.mail.ru/?access_token=tok"}}`))
 	if a.token() != "" {
 		t.Fatalf("token = %q, want empty", a.token())
@@ -68,7 +69,7 @@ func TestCapturedAuthIgnoresOtherMethods(t *testing.T) {
 }
 
 func TestCapturedAuthPrefersSignedInAPIToken(t *testing.T) {
-	a := newCapturedAuth("https://e.mail.ru/api/v1/")
+	a := newCapturedAuth("https://e.mail.ru/api/v1/", nil)
 	a.observe("https://e.mail.ru/api/v1/threads/status/smart?access_token=anonym.guest&email=u@mail.ru")
 	a.observe("https://e.mail.ru/api/v1/threads/status/smart?access_token=real")
 	a.observe("https://id.example.test/?access_token=other")
@@ -85,7 +86,7 @@ func TestCapturedAuthPrefersSignedInAPIToken(t *testing.T) {
 }
 
 func TestCapturedAuthPrefersNewestToken(t *testing.T) {
-	a := newCapturedAuth("https://e.mail.ru/api/v1/")
+	a := newCapturedAuth("https://e.mail.ru/api/v1/", nil)
 	a.observe("https://e.mail.ru/api/v1/threads/status/smart?access_token=old")
 	a.observe("https://e.mail.ru/api/v1/threads/status/smart?access_token=new")
 	if got := a.token(); got != "new" {
@@ -94,7 +95,7 @@ func TestCapturedAuthPrefersNewestToken(t *testing.T) {
 }
 
 func TestCapturedAuthKeepsGuestTokenAsLastResort(t *testing.T) {
-	a := newCapturedAuth("https://e.mail.ru/api/v1/")
+	a := newCapturedAuth("https://e.mail.ru/api/v1/", nil)
 	a.observe("https://e.mail.ru/api/v1/threads/status/smart?access_token=anonym.guest")
 	if got := a.token(); got != "anonym.guest" {
 		t.Fatalf("token = %q, want the guest token", got)
@@ -102,7 +103,7 @@ func TestCapturedAuthKeepsGuestTokenAsLastResort(t *testing.T) {
 }
 
 func TestCapturedAuthDedupesTokens(t *testing.T) {
-	a := newCapturedAuth("https://e.mail.ru/api/v1/")
+	a := newCapturedAuth("https://e.mail.ru/api/v1/", nil)
 	a.observe("https://e.mail.ru/api/v1/x?access_token=same")
 	a.observe("https://e.mail.ru/api/v1/x?access_token=same")
 	if got := len(a.tokens()); got != 1 {
@@ -137,9 +138,9 @@ func TestAcceptCookiesFiltersDomains(t *testing.T) {
 	}
 }
 
-func TestCaptureSessionRequiresLoginURL(t *testing.T) {
-	_, err := captureSession(cliFlags{}, bufio.NewReader(strings.NewReader("")), io.Discard)
-	if !errors.Is(err, errCaptureUnavailable) {
-		t.Fatalf("err = %v, want errCaptureUnavailable", err)
+func TestCaptureRequiresLoginURL(t *testing.T) {
+	_, err := Capture(context.Background(), Options{In: bufio.NewReader(strings.NewReader("")), Out: io.Discard})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
 	}
 }

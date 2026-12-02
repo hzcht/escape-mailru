@@ -1,4 +1,7 @@
-package main
+// Package capture reads a mail.ru session out of a debuggable browser: it
+// watches the browser's own API traffic and validates candidate credentials
+// against the mail API before returning them.
+package capture
 
 import (
 	"bufio"
@@ -7,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"strings"
 	"sync"
@@ -17,9 +21,22 @@ import (
 	"mexporter/internal/session"
 )
 
-// errCaptureUnavailable marks a failure that must fall back to manual import.
-// The wrapped text explains the reason to the user.
-var errCaptureUnavailable = errors.New("automatic session capture is unavailable")
+// ErrUnavailable marks a failure that must fall back to manual import. The
+// wrapped text explains the reason to the user.
+var ErrUnavailable = errors.New("automatic session capture is unavailable")
+
+// Options configures one capture attempt.
+type Options struct {
+	// LoginURL is opened in the debuggable browser.
+	LoginURL string
+	// BaseURL is the mail API endpoint; empty means the production one.
+	BaseURL string
+	// In supplies the user's answers, Out receives prompts.
+	In  *bufio.Reader
+	Out io.Writer
+	// Logger receives diagnostics; nil discards them.
+	Logger *slog.Logger
+}
 
 const (
 	targetTimeout        = 20 * time.Second
@@ -44,6 +61,7 @@ const (
 // checks them against the API rather than trusting whichever arrived first.
 type capturedAuth struct {
 	mu        sync.Mutex
+	log       *slog.Logger
 	base      *url.URL
 	observed  []string
 	onAPI     map[string]bool
@@ -53,7 +71,7 @@ type capturedAuth struct {
 }
 
 // newCapturedAuth builds a collector that recognizes requests to baseURL.
-func newCapturedAuth(baseURL string) *capturedAuth {
+func newCapturedAuth(baseURL string, log *slog.Logger) *capturedAuth {
 	base := strings.TrimSpace(baseURL)
 	if base == "" {
 		base = defaultAPIBase
@@ -62,7 +80,14 @@ func newCapturedAuth(baseURL string) *capturedAuth {
 	if err != nil || u.Host == "" {
 		u = nil
 	}
-	return &capturedAuth{base: u, onAPI: map[string]bool{}, hosts: map[string]string{}}
+	return &capturedAuth{log: log, base: u, onAPI: map[string]bool{}, hosts: map[string]string{}}
+}
+
+// logf writes a capture diagnostic through the configured logger.
+func (a *capturedAuth) logf(format string, args ...any) {
+	if a.log != nil {
+		a.log.Info(fmt.Sprintf(format, args...))
+	}
 }
 
 func (a *capturedAuth) handle(method string, params json.RawMessage) {
@@ -123,7 +148,7 @@ func (a *capturedAuth) observe(raw string) {
 	}
 	a.mu.Unlock()
 	if added {
-		logf("capture: access token candidate from %s (%d chars)", host, len(token))
+		a.logf("capture: access token candidate from %s (%d chars)", host, len(token))
 	}
 }
 
@@ -264,35 +289,44 @@ func captureParams(raw string) url.Values {
 	return nil
 }
 
-// captureSession opens a debuggable browser, waits for the user to sign in,
-// and reads the session out of the browser's own traffic. r is shared with the
+// Capture opens a debuggable browser, waits for the user to sign in, and reads
+// the session out of the browser's own traffic. opts.In is shared with the
 // caller so that a fallback import never loses buffered input.
 //
-// It returns an error wrapping errCaptureUnavailable when the session could
-// not be captured; the caller then falls back to manual JSON import.
-func captureSession(fl cliFlags, r *bufio.Reader, out io.Writer) (session.Session, error) {
-	browser, err := cdp.Launch(cdp.LaunchOptions{LoginURL: fl.loginURL})
-	if err != nil {
-		return session.Session{}, fmt.Errorf("%w (%v)", errCaptureUnavailable, err)
+// It returns an error wrapping ErrUnavailable when the session could not be
+// captured; the caller then falls back to manual JSON import.
+func Capture(ctx context.Context, opts Options) (session.Session, error) {
+	if opts.In == nil {
+		opts.In = bufio.NewReader(strings.NewReader(""))
 	}
-	defer browser.Close()
+	if opts.Out == nil {
+		opts.Out = io.Discard
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	browser, err := cdp.Launch(cdp.LaunchOptions{LoginURL: opts.LoginURL})
+	if err != nil {
+		return session.Session{}, fmt.Errorf("%w (%v)", ErrUnavailable, err)
+	}
+	defer func() { _ = browser.Close() }()
 
-	tctx, tcancel := context.WithTimeout(context.Background(), targetTimeout)
+	tctx, tcancel := context.WithTimeout(ctx, targetTimeout)
 	wsURL, err := browser.Target(tctx)
 	tcancel()
 	if err != nil {
-		return session.Session{}, fmt.Errorf("%w (%v)", errCaptureUnavailable, err)
+		return session.Session{}, fmt.Errorf("%w (%v)", ErrUnavailable, err)
 	}
 
-	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
 	conn, err := cdp.Dial(dctx, wsURL)
 	dcancel()
 	if err != nil {
-		return session.Session{}, fmt.Errorf("%w (%v)", errCaptureUnavailable, err)
+		return session.Session{}, fmt.Errorf("%w (%v)", ErrUnavailable, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
-	auth := newCapturedAuth(fl.baseURL)
+	auth := newCapturedAuth(opts.BaseURL, opts.Logger)
 	conn.SetEventHandler(auth.handle)
 
 	// Sign-in can finish in a new tab; watch every page, not just this one.
@@ -301,28 +335,28 @@ func captureSession(fl cliFlags, r *bufio.Reader, out io.Writer) (session.Sessio
 
 	// Network must be enabled before the user signs in, otherwise the request
 	// that carries the access token has already happened.
-	ectx, ecancel := context.WithTimeout(context.Background(), enableTimeout)
+	ectx, ecancel := context.WithTimeout(ctx, enableTimeout)
 	err = conn.Call(ectx, "Network.enable", nil, nil)
 	ecancel()
 	if err != nil {
-		return session.Session{}, fmt.Errorf("%w (%v)", errCaptureUnavailable, err)
+		return session.Session{}, fmt.Errorf("%w (%v)", ErrUnavailable, err)
 	}
 
-	fmt.Fprintln(out, "A browser window with the login page is open.")
-	fmt.Fprintln(out, "Sign in to the mailbox, then return here and press Enter.")
-	if _, err := r.ReadString('\n'); err != nil && !errors.Is(err, io.EOF) {
+	_, _ = fmt.Fprintln(opts.Out, "A browser window with the login page is open.")
+	_, _ = fmt.Fprintln(opts.Out, "Sign in to the mailbox, then return here and press Enter.")
+	if _, err := opts.In.ReadString('\n'); err != nil && !errors.Is(err, io.EOF) {
 		return session.Session{}, fmt.Errorf("read sign-in confirmation: %w", err)
 	}
-	fmt.Fprintf(out, "Waiting up to %s for the signed-in mailbox traffic...\n", authWaitTimeout)
-	return finishCapture(conn, auth, fl.baseURL, r, out)
+	_, _ = fmt.Fprintf(opts.Out, "Waiting up to %s for the signed-in mailbox traffic...\n", authWaitTimeout)
+	return finishCapture(ctx, conn, auth, opts.BaseURL, opts.In, opts.Out)
 }
 
 // finishCapture waits for a token, collects cookies and tests the collected
 // tokens against the mail API, retrying while the browser finishes signing in.
 // The e-mail address is asked for only when it never showed up in the traffic,
 // so the common case needs no typing at all.
-func finishCapture(conn *cdp.Conn, auth *capturedAuth, baseURL string, r *bufio.Reader, out io.Writer) (session.Session, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), authWaitTimeout)
+func finishCapture(ctx context.Context, conn *cdp.Conn, auth *capturedAuth, baseURL string, r *bufio.Reader, out io.Writer) (session.Session, error) {
+	ctx, cancel := context.WithTimeout(ctx, authWaitTimeout)
 	defer cancel()
 
 	deadline := time.Now().Add(authWaitTimeout)
@@ -345,12 +379,12 @@ func finishCapture(conn *cdp.Conn, auth *capturedAuth, baseURL string, r *bufio.
 			lastWebAttempt = time.Now()
 			captured, err := verifyWebCaptured(ctx, conn, baseURL)
 			if err == nil {
-				logf("capture: session verified via web bootstrap")
+				auth.logf("capture: session verified via web bootstrap")
 				return captured, nil
 			}
 			if msg := err.Error(); msg != lastWebErr {
 				lastWebErr = msg
-				logf("capture: web session check failed: %v (retrying)", err)
+				auth.logf("capture: web session check failed: %v (retrying)", err)
 			}
 			lastErr = err
 		}
@@ -360,7 +394,7 @@ func finishCapture(conn *cdp.Conn, auth *capturedAuth, baseURL string, r *bufio.
 		if len(tokens) > 0 && !askedMailbox {
 			mailbox = auth.mailbox()
 			if mailbox == "" {
-				fmt.Fprint(out, "Mailbox e-mail (not seen in browser traffic): ")
+				_, _ = fmt.Fprint(out, "Mailbox e-mail (not seen in browser traffic): ")
 				line, err := r.ReadString('\n')
 				if err != nil && !errors.Is(err, io.EOF) {
 					return session.Session{}, fmt.Errorf("read e-mail: %w", err)
@@ -381,17 +415,17 @@ func finishCapture(conn *cdp.Conn, auth *capturedAuth, baseURL string, r *bufio.
 			lastAttempt = time.Now()
 			captured, err := verifyCaptured(ctx, conn, tokens, auth.csrf(), mailbox, baseURL)
 			if err == nil {
-				logf("capture: session verified via sniffed token (%s)", auth.hostSource(captured.AccessToken))
+				auth.logf("capture: session verified via sniffed token (%s)", auth.hostSource(captured.AccessToken))
 				return captured, nil
 			}
 			lastErr = err
 			if fresh {
-				logf("capture: token candidate rejected (%v), still waiting for the signed-in one", err)
+				auth.logf("capture: token candidate rejected (%v), still waiting for the signed-in one", err)
 			}
 		}
 		if time.Since(lastHeartbeat) >= heartbeatInterval {
 			lastHeartbeat = time.Now()
-			logf("capture: still waiting for the signed-in mailbox (%s left)", time.Until(deadline).Round(time.Second))
+			auth.logf("capture: still waiting for the signed-in mailbox (%s left)", time.Until(deadline).Round(time.Second))
 		}
 		select {
 		case <-ctx.Done():
@@ -406,10 +440,10 @@ func finishCapture(conn *cdp.Conn, auth *capturedAuth, baseURL string, r *bufio.
 func captureFailure(last error, auth *capturedAuth) error {
 	if last != nil {
 		return fmt.Errorf("%w (no captured token was accepted by the API: %v; tokens came from %s)",
-			errCaptureUnavailable, last, auth.hostSummary())
+			ErrUnavailable, last, auth.hostSummary())
 	}
 	return fmt.Errorf("%w (timed out after %s waiting for the browser to authenticate; tokens came from %s)",
-		errCaptureUnavailable, authWaitTimeout, auth.hostSummary())
+		ErrUnavailable, authWaitTimeout, auth.hostSummary())
 }
 
 // verifyWebCaptured builds a session from the browser cookies and the token
@@ -562,7 +596,7 @@ func (w *targetWatcher) attach(target cdp.PageTarget) {
 		_ = conn.Close()
 		return
 	}
-	logf("capture: watching another browser tab")
+	w.auth.logf("capture: watching another browser tab")
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()

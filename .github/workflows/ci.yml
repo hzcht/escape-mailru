@@ -5,6 +5,16 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: '1.27.4'
+  GOFUMPT_VERSION: v0.12.0
+  GOLANGCI_LINT_VERSION: v2.15.0
+  GOVULNCHECK_VERSION: v1.10.0
+  GOSEC_VERSION: v2.30.0
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -16,11 +26,17 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go/go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: false
 
-      - name: gofmt
-        run: test -z "$(gofmt -l .)"
+      - name: install tools
+        run: |
+          go install mvdan.cc/gofumpt@${{ env.GOFUMPT_VERSION }}
+          go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
+          go install github.com/securego/gosec/v2/cmd/gosec@${{ env.GOSEC_VERSION }}
+
+      - name: gofumpt
+        run: test -z "$(gofumpt -l .)"
 
       - name: go vet
         run: go vet ./...
@@ -29,10 +45,22 @@ jobs:
         run: go build ./cmd/mexporter
 
       - name: go test
-        run: go test ./...
+        run: go test ./... -count=1
 
       - name: go test -race
-        run: go test -race ./...
+        run: go test -race ./... -count=1
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          working-directory: go
+
+      - name: govulncheck
+        run: govulncheck ./...
+
+      - name: gosec
+        run: gosec ./...
 
   fuzz-smoke:
     runs-on: ubuntu-latest
@@ -44,7 +72,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go/go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: false
 
       - name: layout fuzz

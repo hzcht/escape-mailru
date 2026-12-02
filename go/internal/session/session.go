@@ -50,7 +50,7 @@ type Session struct {
 //   - Errors: wraps filesystem, JSON and validation failures.
 func Load(path string) (Session, error) {
 	var s Session
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- path is the operator-supplied session file.
 	if err != nil {
 		return s, fmt.Errorf("REQ-EXPORT-010: read session: %w", err)
 	}
@@ -86,10 +86,11 @@ func Save(path string, s Session) error {
 	if err := Validate(s, time.Now()); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return fmt.Errorf("REQ-EXPORT-010: create session dir: %w", err)
 	}
 	s.Version = Version
+	// #nosec G117 -- the session file intentionally stores the API token; it is written with mode 0600.
 	raw, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return fmt.Errorf("REQ-EXPORT-010: encode session: %w", err)
@@ -148,7 +149,7 @@ func cookieMatchesHost(domain, host string) bool {
 
 // validCookie rejects names and values that would corrupt the Cookie header.
 func validCookie(c Cookie) bool {
-	return (&http.Cookie{Name: c.Name, Value: c.Value}).Valid() == nil
+	return (&http.Cookie{Name: c.Name, Value: c.Value}).Valid() == nil // #nosec G124 -- the cookie is validated, never sent.
 }
 
 // ExpiryWarning reports cookies from mail domains that expire within seven

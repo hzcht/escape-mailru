@@ -76,7 +76,7 @@ func Launch(opts LaunchOptions) (*Browser, error) {
 		"--disable-infobars",
 		opts.LoginURL,
 	}
-	cmd := exec.Command(path, args...)
+	cmd := exec.Command(path, args...) // #nosec G204 -- path is a browser executable discovered from known install roots.
 	if err := cmd.Start(); err != nil {
 		if remove {
 			_ = os.RemoveAll(profile)
@@ -107,7 +107,7 @@ func (b *Browser) waitPort(timeout time.Duration) (int, error) {
 	path := filepath.Join(b.profileDir, "DevToolsActivePort")
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if raw, err := os.ReadFile(path); err == nil {
+		if raw, err := os.ReadFile(path); err == nil { // #nosec G304 -- path is DevToolsActivePort inside our temp profile.
 			lines := strings.Split(string(raw), "\n")
 			if len(lines) > 0 {
 				if port, err := strconv.Atoi(strings.TrimSpace(lines[0])); err == nil && port > 0 {
@@ -191,7 +191,7 @@ func fetchTargets(client *http.Client, req *http.Request) ([]target, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cdp: list targets: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("cdp: list targets: %s: %s", resp.Status, strings.TrimSpace(string(body)))
@@ -237,7 +237,7 @@ func (b *Browser) Close() error {
 	if b.process != nil {
 		if runtime.GOOS == "windows" {
 			// Chrome spawns children; killing only the root leaves them behind.
-			kill := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(b.process.Pid))
+			kill := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(b.process.Pid)) // #nosec G204 -- fixed taskkill arguments plus our own PID.
 			if err := kill.Run(); err != nil {
 				if err := b.process.Kill(); err != nil {
 					errs = append(errs, err)
@@ -288,7 +288,7 @@ func resolveBrowser(explicit string) (string, error) {
 		for _, root := range roots {
 			for _, rel := range rels {
 				candidate := filepath.Join(root, rel)
-				if _, err := os.Stat(candidate); err == nil {
+				if _, err := os.Stat(candidate); err == nil { // #nosec G703 -- candidate is a fixed browser path under a known install root.
 					return candidate, nil
 				}
 			}

@@ -33,8 +33,8 @@ func TestDialWSRejectsScheme(t *testing.T) {
 
 func TestFrameRoundTrip(t *testing.T) {
 	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
 	wa := &wsConn{conn: a, br: bufio.NewReader(a)}
 	wb := &wsConn{conn: b, br: bufio.NewReader(b)}
 
@@ -73,8 +73,8 @@ func TestFrameRoundTrip(t *testing.T) {
 
 func TestReadLoopReassemblesFragments(t *testing.T) {
 	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
 	wb := &wsConn{conn: b, br: bufio.NewReader(b)}
 
 	msgs := make(chan []byte, 1)
@@ -107,8 +107,8 @@ func writeRawFrame(t *testing.T, w io.Writer, fin, opcode byte, payload []byte) 
 
 func TestConnCallRoundTrip(t *testing.T) {
 	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
 	srv := &wsConn{conn: a, br: bufio.NewReader(a)}
 	conn := &Conn{
 		ws:      &wsConn{conn: b, br: bufio.NewReader(b)},
@@ -235,7 +235,7 @@ func TestTargetUsesDevToolsEndpoint(t *testing.T) {
 		if r.URL.Path != "/json/list" {
 			t.Errorf("path = %q", r.URL.Path)
 		}
-		fmt.Fprint(w, `[{"type":"page","url":"https://e.mail.ru/","webSocketDebuggerUrl":"ws://127.0.0.1:9/devtools/page/1"}]`)
+		_, _ = fmt.Fprint(w, `[{"type":"page","url":"https://e.mail.ru/","webSocketDebuggerUrl":"ws://127.0.0.1:9/devtools/page/1"}]`)
 	}))
 	defer srv.Close()
 
@@ -256,7 +256,7 @@ func TestPageTargetsListsOnlyPages(t *testing.T) {
 		if r.URL.Path != "/json/list" {
 			t.Errorf("path = %q", r.URL.Path)
 		}
-		fmt.Fprint(w, `[
+		_, _ = fmt.Fprint(w, `[
 			{"type":"page","url":"https://e.mail.ru/inbox/","webSocketDebuggerUrl":"ws://127.0.0.1:9/devtools/page/1"},
 			{"type":"page","url":"https://id.vk.ru/","webSocketDebuggerUrl":"ws://127.0.0.1:9/devtools/page/2"},
 			{"type":"background","url":"https://e.mail.ru/","webSocketDebuggerUrl":"ws://127.0.0.1:9/devtools/page/3"}
@@ -276,7 +276,7 @@ func TestPageTargetsListsOnlyPages(t *testing.T) {
 
 func TestTargetReportsMissingTargets(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `[]`)
+		_, _ = fmt.Fprint(w, `[]`)
 	}))
 	defer srv.Close()
 
@@ -308,13 +308,13 @@ func TestDialWSHandshakeError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_, _ = conn.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
 	}()
 
@@ -326,7 +326,7 @@ func TestDialWSHandshakeError(t *testing.T) {
 
 func TestConnCallAfterClose(t *testing.T) {
 	a, b := net.Pipe()
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 	conn := &Conn{
 		ws:      &wsConn{conn: b, br: bufio.NewReader(b)},
 		waiters: make(map[int]chan callResult),
@@ -398,7 +398,7 @@ func TestDialAndCallOverWebSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	wsURL := "ws://" + ln.Addr().String() + "/devtools/page/1"
 
 	go func() {
@@ -406,7 +406,7 @@ func TestDialAndCallOverWebSocket(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		br := bufio.NewReader(conn)
 		req, err := http.ReadRequest(br)
 		if err != nil {
@@ -433,7 +433,7 @@ func TestDialAndCallOverWebSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	var out struct {
 		OK bool `json:"ok"`

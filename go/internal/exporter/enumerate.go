@@ -191,14 +191,17 @@ func nextStale(stale, newThreads int) int {
 // resolveThread expands multi-message threads. A failed thread is reported
 // instead of silently falling back to its newest message.
 func (s *Service) resolveThread(ctx context.Context, t mailapi.Thread) ([]mailapi.Message, bool, bool, error) {
-	last := t.Last
-	if t.Expand != nil && *t.Expand != "" {
-		last = *t.Expand
-	}
+	last := threadLast(t)
 	if t.Length <= 1 {
 		msgs := fallbackMessage(t, last)
 		if len(msgs) == 0 {
 			return nil, true, false, nil
+		}
+		return msgs, false, false, nil
+	}
+	if msgs, ok := s.cache.lookup(t); ok {
+		if s.opts.Verbose {
+			s.logf("thread %s: reused cached expansion (%d messages)", t.ID, len(msgs))
 		}
 		return msgs, false, false, nil
 	}
@@ -215,6 +218,7 @@ func (s *Service) resolveThread(ctx context.Context, t mailapi.Thread) ([]mailap
 		return nil, true, false, nil
 	}
 	partial := t.Length > 0 && len(msgs) < t.Length
+	s.cache.store(t, msgs, partial)
 	return msgs, false, partial, nil
 }
 

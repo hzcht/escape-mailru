@@ -59,7 +59,7 @@ func TestRecordStatsAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 	if got := reopened.Stats(); got.Total != 3 || got.Downloaded != 1 {
 		t.Fatalf("resumed stats = %+v", got)
 	}
@@ -82,7 +82,7 @@ func TestLoadSnapshotFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	if got := j.Stats(); got.Total != 1 || got.Downloaded != 1 {
 		t.Fatalf("snapshot stats = %+v", got)
 	}
@@ -98,7 +98,7 @@ func TestScanSkipsCorruptLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	if got := j.Stats(); got.Total != 2 {
 		t.Fatalf("stats = %+v", got)
 	}
@@ -109,7 +109,7 @@ func TestRecordCanceled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := j.Record(ctx, Entry{MessageID: "m1"}); err == nil {
@@ -172,7 +172,7 @@ func TestLoadSnapshotThenJSONL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	stats := j.Stats()
 	if stats.Total != 3 || stats.Downloaded != 2 || stats.Failed != 1 {
 		t.Fatalf("stats = %+v", stats)
@@ -192,7 +192,7 @@ func TestEmptyJSONLKeepsSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	if got := j.Stats(); got.Total != 1 || got.Downloaded != 1 {
 		t.Fatalf("stats = %+v", got)
 	}
@@ -208,7 +208,7 @@ func TestCorruptJSONLKeepsSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	if got := j.Stats(); got.Total != 1 {
 		t.Fatalf("stats = %+v", got)
 	}
@@ -229,7 +229,7 @@ func TestVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	ctx := context.Background()
 	for _, e := range []Entry{
 		{MessageID: "good", Status: StatusDownloaded, Dest: "sub/a.eml", Size: int64(len(content)), SHA256: hash},
@@ -329,7 +329,7 @@ func TestVerifyHashEmptyAndUnreadable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	ctx := context.Background()
 	for _, e := range []Entry{
 		{MessageID: "hash", Status: StatusDownloaded, Dest: "a.eml", Size: 3, SHA256: strings.Repeat("00", 32)},
@@ -359,7 +359,7 @@ func TestVerifyIssueLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	ctx := context.Background()
 	for i := 0; i < verifyIssueLimit+5; i++ {
 		e := Entry{MessageID: fmt.Sprintf("m%03d", i), Status: StatusDownloaded, Dest: fmt.Sprintf("gone%03d.eml", i), Size: 1}
@@ -373,6 +373,25 @@ func TestVerifyIssueLimit(t *testing.T) {
 	}
 	if rep.Missing != verifyIssueLimit+5 || len(rep.Issues) != verifyIssueLimit || !rep.Truncated {
 		t.Fatalf("report = %+v", rep)
+	}
+	// Parallel checks must still report issues in journal order.
+	if rep.Issues[0].MessageID != "m000" || rep.Issues[verifyIssueLimit-1].MessageID != "m099" {
+		t.Fatalf("issue order = %q ... %q", rep.Issues[0].MessageID, rep.Issues[verifyIssueLimit-1].MessageID)
+	}
+}
+
+func TestVerifyWorkers(t *testing.T) {
+	if got := verifyWorkers(0); got != 1 {
+		t.Fatalf("verifyWorkers(0) = %d", got)
+	}
+	if got := verifyWorkers(1); got != 1 {
+		t.Fatalf("verifyWorkers(1) = %d", got)
+	}
+	for _, n := range []int{2, 10, 1000} {
+		got := verifyWorkers(n)
+		if got < 1 || got > 8 || got > n {
+			t.Fatalf("verifyWorkers(%d) = %d", n, got)
+		}
 	}
 }
 
@@ -478,7 +497,7 @@ func TestRecordOnReadOnlyJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ro.Close()
+	defer func() { _ = ro.Close() }()
 	if err := ro.Record(context.Background(), Entry{MessageID: "m2", Status: StatusDownloaded}); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("record = %v, want ErrReadOnly", err)
 	}
@@ -490,7 +509,7 @@ func TestMaxDateUnix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	if _, ok := j.MaxDateUnix(); ok {
 		t.Fatal("empty journal must report no date")
 	}

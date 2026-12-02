@@ -25,6 +25,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"mexporter/internal/capture"
 	"mexporter/internal/config"
 	"mexporter/internal/exporter"
 	"mexporter/internal/journal"
@@ -78,6 +79,9 @@ const (
 	exitFail     = 1
 	exitAuth     = 2
 	exitCanceled = 130
+
+	// sessionVerifyTimeout bounds the API check before a fresh session is saved.
+	sessionVerifyTimeout = 30 * time.Second
 )
 
 func main() {
@@ -86,17 +90,17 @@ func main() {
 
 // run wires the process and maps errors to exit codes.
 func run(args []string) int {
-	prevQuiet := logQuiet
-	defer func() { logQuiet = prevQuiet }()
+	prevLogger := logger
+	defer func() { logger = prevLogger }()
 	fl, err := parseFlags(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
 		}
-		logf("FATAL: %v", err)
+		errorf("FATAL: %v", err)
 		return exitFail
 	}
-	logQuiet = fl.quiet
+	logger = newLogger(os.Stderr, fl.quiet)
 	if fl.version {
 		fmt.Println("mexporter", Version)
 		return exitOK
@@ -121,7 +125,6 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// logQuiet was set immediately after flag parsing.
 	sess, err := session.Load(fl.sessionPath)
 	if err != nil {
 		return fail(err)
@@ -415,7 +418,7 @@ func execute(ctx context.Context, cli *mailapi.Client, nodes []*layout.Node, ids
 		From:          fl.from,
 		Subject:       fl.subject,
 		Incremental:   fl.incremental,
-		Logf:          logf,
+		Logger:        logger,
 	}
 	if !fl.quiet {
 		opts.Progress = os.Stderr
@@ -441,7 +444,7 @@ func execute(ctx context.Context, cli *mailapi.Client, nodes []*layout.Node, ids
 		return exitOK
 	}
 
-	if err := os.MkdirAll(accountDir, 0o755); err != nil {
+	if err := os.MkdirAll(accountDir, 0o750); err != nil {
 		return fail(fmt.Errorf("create output dir: %w", err))
 	}
 	release, err := acquireLock(accountDir, fl.force)
@@ -577,9 +580,9 @@ func printTreeJSON(nodes []*layout.Node) {
 // printTree writes the folder table to stdout.
 func printTree(nodes []*layout.Node) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tMESSAGES\tPATH")
+	_, _ = fmt.Fprintln(w, "ID\tMESSAGES\tPATH")
 	for _, n := range nodes {
-		fmt.Fprintf(w, "%s\t%d\t%s\n", n.ID, n.MessagesTotal, n.Path)
+		_, _ = fmt.Fprintf(w, "%s\t%d\t%s\n", n.ID, n.MessagesTotal, n.Path)
 	}
 	if err := w.Flush(); err != nil {
 		logf("print tree: %v", err)
@@ -897,7 +900,7 @@ func writeMbox(accountDir, dest string, entries []journal.Entry) error {
 		if err != nil {
 			return err
 		}
-		raw, err := os.ReadFile(src)
+		raw, err := os.ReadFile(src) // #nosec G304 -- safeJournalDest proved src stays below the account dir.
 		if err != nil {
 			return fmt.Errorf("read %s: %w", e.Dest, err)
 		}
@@ -941,7 +944,7 @@ func safeJournalDest(accountDir, dest string) (string, error) {
 }
 
 func syncMboxDir(dir string) {
-	f, err := os.Open(dir)
+	f, err := os.Open(dir) // #nosec G304 -- dir is the output directory being fsynced.
 	if err != nil {
 		return
 	}
@@ -962,9 +965,15 @@ func bootstrapSession(fl cliFlags) error {
 	fmt.Fprintf(os.Stderr, "Target session file: %s\n", fl.sessionPath)
 
 	r := bufio.NewReader(os.Stdin)
-	s, err := captureSession(fl, r, os.Stderr)
+	s, err := capture.Capture(context.Background(), capture.Options{
+		LoginURL: fl.loginURL,
+		BaseURL:  fl.baseURL,
+		In:       r,
+		Out:      os.Stderr,
+		Logger:   logger,
+	})
 	if err != nil {
-		if !errors.Is(err, errCaptureUnavailable) {
+		if !errors.Is(err, capture.ErrUnavailable) {
 			return err
 		}
 		logf("automatic capture unavailable: %v", err)
@@ -1004,7 +1013,7 @@ func manualSession(fl cliFlags, r *bufio.Reader) (session.Session, error) {
 // promptSession reads session JSON from a file path or pasted stdin.
 func promptSession(in io.Reader, out io.Writer) (session.Session, error) {
 	r := bufio.NewReader(in)
-	fmt.Fprint(out, "Path to session JSON file (leave empty to paste JSON): ")
+	_, _ = fmt.Fprint(out, "Path to session JSON file (leave empty to paste JSON): ")
 	line, err := r.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return session.Session{}, fmt.Errorf("read session input: %w", err)
@@ -1012,12 +1021,12 @@ func promptSession(in io.Reader, out io.Writer) (session.Session, error) {
 	path := strings.TrimSpace(line)
 	var raw []byte
 	if path != "" {
-		raw, err = os.ReadFile(path)
+		raw, err = os.ReadFile(path) // #nosec G304 -- path is the operator-supplied session file.
 		if err != nil {
 			return session.Session{}, fmt.Errorf("read session file: %w", err)
 		}
 	} else {
-		fmt.Fprintln(out, "Paste session JSON, then enter a single '.' on a new line:")
+		_, _ = fmt.Fprintln(out, "Paste session JSON, then enter a single '.' on a new line:")
 		var b strings.Builder
 		for {
 			l, e := r.ReadString('\n')
@@ -1058,11 +1067,11 @@ func openBrowser(url string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url) // #nosec G204 -- fixed opener plus the operator-supplied login URL.
 	case "darwin":
-		cmd = exec.Command("open", url)
+		cmd = exec.Command("open", url) // #nosec G204 -- fixed opener plus the operator-supplied login URL.
 	default:
-		cmd = exec.Command("xdg-open", url)
+		cmd = exec.Command("xdg-open", url) // #nosec G204 -- fixed opener plus the operator-supplied login URL.
 	}
 	if err := cmd.Start(); err != nil {
 		return err
@@ -1085,7 +1094,7 @@ func acquireLock(accountDir string, force bool) (func(), error) {
 	}
 	content := fmt.Sprintf("token=%s\npid=%d\nstarted=%s\n", token, os.Getpid(), time.Now().Format(time.RFC3339))
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- path is the lock file for this output dir.
 	if err == nil {
 		if _, werr := f.WriteString(content); werr != nil {
 			_ = f.Close()
@@ -1118,7 +1127,7 @@ func acquireLock(accountDir string, force bool) (func(), error) {
 
 // releaseLock removes the lock only when this process still owns it.
 func releaseLock(path, token string) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- path is the lock file for this output dir.
 	if err != nil {
 		return
 	}
@@ -1137,7 +1146,7 @@ func lockToken() (string, error) {
 
 // parseLockPID reads the pid from a lock file.
 func parseLockPID(path string) (int, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- path is the lock file for this output dir.
 	if err != nil {
 		return 0, err
 	}
@@ -1148,20 +1157,4 @@ func parseLockPID(path string) (int, error) {
 		}
 	}
 	return 0, errors.New("pid not found in lock file")
-}
-
-var logQuiet bool // set from flags
-
-// logf writes a timestamped line to stderr.
-func logf(format string, args ...any) {
-	if logQuiet {
-		return
-	}
-	errorf(format, args...)
-}
-
-// errorf writes a timestamped line even with -q: fatal diagnostics must never
-// be suppressed.
-func errorf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
 }

@@ -176,7 +176,7 @@ func (c *Client) getBytes(ctx context.Context, path string, params url.Values, t
 		return nil, fmt.Errorf("http get %s: %w", path, sanitizeTransportError(err))
 	}
 	// NOERR: the body is read below; a close error cannot change the result.
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyBytes))
 		// Drain a little more so the connection can be reused; never block on
@@ -382,7 +382,7 @@ func jitter(d time.Duration) time.Duration {
 	if delta <= 0 {
 		return d
 	}
-	return d - time.Duration(delta) + time.Duration(rand.Int64N(delta*2+1))
+	return d - time.Duration(delta) + time.Duration(rand.Int64N(delta*2+1)) // #nosec G404 -- retry jitter needs no cryptographic randomness.
 }
 
 // listParams builds the shared threads/status/smart query.
@@ -462,7 +462,7 @@ func (c *Client) fetchWebTokenOnce(ctx context.Context) (token, email string, er
 		return "", "", fmt.Errorf("open web UI: %w", sanitizeTransportError(err))
 	}
 	// NOERR: the body is read below; a close error cannot change the result.
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyBytes))
 		return "", "", classifyHTTP(resp.StatusCode, string(body), retryAfter(resp))

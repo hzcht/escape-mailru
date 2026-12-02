@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -668,29 +669,13 @@ func TestEarliestExpiry(t *testing.T) {
 }
 
 func TestQuietSuppressesInfoButNotFatal(t *testing.T) {
-	prev := logQuiet
-	defer func() { logQuiet = prev }()
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := os.Stderr
-	os.Stderr = w
-	defer func() { os.Stderr = old }()
-	logQuiet = true
-	logf("hidden info")
-	errorf("visible fatal")
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	os.Stderr = old
-	raw, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := string(raw)
+	var buf bytes.Buffer
+	lg := newLogger(&buf, true)
+	lg.Info("hidden info")
+	lg.Error("visible fatal")
+	out := buf.String()
 	if strings.Contains(out, "hidden info") || !strings.Contains(out, "visible fatal") {
-		t.Fatalf("stderr = %q", out)
+		t.Fatalf("output = %q", out)
 	}
 }
 

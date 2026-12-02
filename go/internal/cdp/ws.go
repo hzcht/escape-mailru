@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- RFC 6455 requires SHA-1 for the WebSocket handshake.
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -73,7 +73,7 @@ func dialWS(ctx context.Context, target string) (*wsConn, error) {
 	}
 	conn := &wsConn{conn: raw, br: bufio.NewReader(raw)}
 	if err := conn.handshake(u); err != nil {
-		raw.Close()
+		_ = raw.Close()
 		return nil, err
 	}
 	_ = raw.SetDeadline(time.Time{})
@@ -118,7 +118,7 @@ func (w *wsConn) handshake(u *url.URL) error {
 
 // acceptKey computes Sec-WebSocket-Accept per RFC 6455 section 4.2.2.
 func acceptKey(key string) string {
-	sum := sha1.Sum([]byte(key + wsGUID))
+	sum := sha1.Sum([]byte(key + wsGUID)) // #nosec G401 -- required by RFC 6455; not used for security.
 	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
@@ -172,9 +172,9 @@ func (w *wsConn) writeFrame(opcode byte, payload []byte) error {
 	head = append(head, 0x80|opcode)
 	switch {
 	case l <= 125:
-		head = append(head, byte(0x80|l))
+		head = append(head, byte(0x80|l)) // #nosec G115 -- l <= 125 in this branch.
 	case l <= 65535:
-		head = append(head, 0x80|126, byte(l>>8), byte(l))
+		head = append(head, 0x80|126, byte(l>>8), byte(l)) // #nosec G115 -- l <= 65535 in this branch.
 	default:
 		head = append(head, 0x80|127)
 		var ext [8]byte

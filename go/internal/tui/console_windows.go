@@ -74,7 +74,7 @@ func openTerminal() (terminal, error) {
 		return nil, err
 	}
 	if err := setConsoleMode(out, outMode|enableVirtualTerminalProcess); err != nil {
-		setConsoleMode(in, inMode) // NOERR: best-effort rollback.
+		_ = setConsoleMode(in, inMode) // NOERR: best-effort rollback.
 		return nil, err
 	}
 	return &winTerminal{in: in, out: out, inMode: inMode, outMode: outMode, reader: bufio.NewReader(os.Stdin)}, nil
@@ -83,7 +83,7 @@ func openTerminal() (terminal, error) {
 // consoleMode reads a console mode.
 func consoleMode(h syscall.Handle) (uint32, error) {
 	var mode uint32
-	ok, _, callErr := procGetConsoleMode.Call(uintptr(h), uintptr(unsafe.Pointer(&mode)))
+	ok, _, callErr := procGetConsoleMode.Call(uintptr(h), uintptr(unsafe.Pointer(&mode))) // #nosec G103 -- Windows console API requires unsafe pointers.
 	if ok == 0 {
 		return 0, fmt.Errorf("GetConsoleMode: %w", callErr)
 	}
@@ -195,7 +195,7 @@ func (t *winTerminal) readEscape() (key, error) {
 // Size returns the console window size.
 func (t *winTerminal) Size() (int, int) {
 	var info screenBufferInfo
-	ok, _, _ := procGetConsoleScreenBufferInfo.Call(uintptr(t.out), uintptr(unsafe.Pointer(&info)))
+	ok, _, _ := procGetConsoleScreenBufferInfo.Call(uintptr(t.out), uintptr(unsafe.Pointer(&info))) // #nosec G103 -- Windows console API requires unsafe pointers.
 	if ok == 0 {
 		return defaultTerminalHeight, defaultTerminalWidth
 	}

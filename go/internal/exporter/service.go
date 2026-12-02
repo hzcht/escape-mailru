@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -62,7 +63,8 @@ type Options struct {
 	// IgnoreJournal re-downloads messages that the journal already marks done.
 	IgnoreJournal bool
 	Progress      io.Writer
-	Logf          func(format string, args ...any)
+	// Logger receives diagnostics. A nil logger discards them.
+	Logger *slog.Logger
 	// ProgressInterval and RetryFirstBackoff are configurable for tests.
 	ProgressInterval  time.Duration
 	RetryFirstBackoff time.Duration
@@ -123,6 +125,8 @@ type Service struct {
 	api     API
 	journal *journal.Journal
 	opts    Options
+	logger  *slog.Logger
+	cache   *threadCache
 	seen    map[string]struct{}
 
 	found          atomic.Int64
@@ -162,7 +166,14 @@ func New(api API, j *journal.Journal, opts Options) *Service {
 	if opts.MaxEnumerationOffset <= 0 {
 		opts.MaxEnumerationOffset = defaultMaxEnumerationOffset
 	}
-	return &Service{api: api, journal: j, opts: opts, seen: map[string]struct{}{}}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	s := &Service{api: api, journal: j, opts: opts, logger: opts.Logger, seen: map[string]struct{}{}}
+	if opts.AccountDir != "" {
+		s.cache = loadThreadCache(opts.AccountDir, opts.Logger)
+	}
+	return s
 }
 
 // Run exports the selected folders in tree order.
@@ -178,6 +189,9 @@ func (s *Service) Run(ctx context.Context, nodes []*layout.Node) (Summary, error
 	}
 	// Closed by Run after the progress goroutine is created.
 	defer func() { close(stop); progressWG.Wait() }()
+	if !s.opts.DryRun {
+		defer s.cache.save()
+	}
 
 	selected := s.selectedSet()
 	if !s.opts.DryRun {
@@ -462,10 +476,10 @@ func (s *Service) limitReached() bool {
 	return s.opts.Limit > 0 && s.attempted.Load() >= int64(s.opts.Limit)
 }
 
-// logf writes a diagnostic line when a logger is configured.
+// logf writes a diagnostic line through the configured logger.
 func (s *Service) logf(format string, args ...any) {
-	if s.opts.Logf != nil {
-		s.opts.Logf(format, args...)
+	if s.logger != nil {
+		s.logger.Info(fmt.Sprintf(format, args...))
 	}
 }
 
@@ -496,7 +510,7 @@ func (s *Service) progressLoop(ctx context.Context, stop <-chan struct{}) {
 			if found > 0 {
 				progress = fmt.Sprintf("%d/%d", done, found)
 			}
-			fmt.Fprintf(s.opts.Progress, "\r[%s] %s | %s ok=%d fail=%d skip=%d | %.1f MB | %.0f KB/s | ETA %s   ",
+			_, _ = fmt.Fprintf(s.opts.Progress, "\r[%s] %s | %s ok=%d fail=%d skip=%d | %.1f MB | %.0f KB/s | ETA %s   ",
 				now.Format("15:04:05"), truncateRunes(cur, 40), progress,
 				s.downloaded.Load(), s.failed.Load(), s.skipped.Load(),
 				float64(b)/1024/1024, speed, formatETA(found-done, doneRate))

@@ -492,10 +492,15 @@ func TestClassifyEnvelope(t *testing.T) {
 		status flexString
 		kind   string
 	}{
-		{"", "ok"}, {"ok", "ok"}, {"200", "ok"},
-		{"401", "auth"}, {"403", "auth"},
-		{"429", "rate"}, {"503", "rate"},
-		{"500", "api"}, {"oops", "api"},
+		{"", "ok"},
+		{"ok", "ok"},
+		{"200", "ok"},
+		{"401", "auth"},
+		{"403", "auth"},
+		{"429", "rate"},
+		{"503", "rate"},
+		{"500", "api"},
+		{"oops", "api"},
 	}
 	for _, tt := range tests {
 		err := classifyEnvelope(tt.status)

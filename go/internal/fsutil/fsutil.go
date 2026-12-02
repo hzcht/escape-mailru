@@ -53,7 +53,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 // SyncDir flushes a directory entry after a rename. Best-effort: not every
 // platform supports directory fsync.
 func SyncDir(dir string) {
-	d, err := os.Open(dir)
+	d, err := os.Open(dir) // #nosec G304 -- dir is an application-owned directory to fsync.
 	if err != nil {
 		return
 	}

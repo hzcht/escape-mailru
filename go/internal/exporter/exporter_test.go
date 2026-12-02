@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +28,7 @@ type fakeAPI struct {
 	data        map[string][]byte
 	downloadErr map[string]error
 	listErr     map[string]error
+	expanded    int
 }
 
 func newFake() *fakeAPI {
@@ -54,6 +55,7 @@ func (f *fakeAPI) ListPage(_ context.Context, folderID string, offset, _ int, _ 
 }
 
 func (f *fakeAPI) ThreadMessages(_ context.Context, threadID string) ([]mailapi.Message, error) {
+	f.expanded++
 	if err := f.threadErr[threadID]; err != nil {
 		return nil, err
 	}
@@ -97,7 +99,7 @@ func TestRunDownloadsAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	f := twoMessages()
 	s := New(f, j, Options{AccountDir: account, Workers: 2, PageSize: 2, Delay: 0})
 	nodes := []*layout.Node{node("0", "Inbox", 2)}
@@ -143,7 +145,7 @@ func TestRunDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	s := New(twoMessages(), j, Options{AccountDir: account, Workers: 1, PageSize: 2, DryRun: true})
 	sum, err := s.Run(context.Background(), []*layout.Node{node("0", "Inbox", 2)})
 	if err != nil {
@@ -175,7 +177,7 @@ func TestMultiThreadExpansionAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	f := newFake()
 	f.pages["0"] = map[int][]mailapi.Thread{
 		0: {
@@ -204,7 +206,7 @@ func TestLimitStopsDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	f := twoMessages()
 	s := New(f, j, Options{AccountDir: account, Workers: 1, PageSize: 2, Limit: 1})
 	sum, err := s.Run(context.Background(), []*layout.Node{node("0", "Inbox", 2)})
@@ -225,7 +227,7 @@ func TestAuthErrorStopsRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	f := twoMessages()
 	f.downloadErr["m1"] = mailapi.ErrAuth
 	s := New(f, j, Options{AccountDir: account, Workers: 1, PageSize: 2})
@@ -241,7 +243,7 @@ func TestFolderListErrorContinues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	f := twoMessages()
 	f.listErr["1"] = &mailapi.APIError{Status: 400}
 	s := New(f, j, Options{AccountDir: account, Workers: 1, PageSize: 2, DryRun: true})
@@ -318,9 +320,9 @@ func TestNewDefaultsAndSelection(t *testing.T) {
 func TestLogf(t *testing.T) {
 	New(newFake(), nil, Options{}).logf("no logger %d", 1)
 	var buf bytes.Buffer
-	s := New(newFake(), nil, Options{Logf: func(f string, a ...any) { _, _ = fmt.Fprintf(&buf, f, a...) }})
+	s := New(newFake(), nil, Options{Logger: slog.New(slog.NewTextHandler(&buf, nil))})
 	s.logf("value=%d", 7)
-	if buf.String() != "value=7" {
+	if !strings.Contains(buf.String(), "value=7") {
 		t.Fatalf("log = %q", buf.String())
 	}
 }
@@ -338,7 +340,7 @@ func TestRecordFailureThroughRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	f := twoMessages()
 	f.downloadErr["m1"] = context.Canceled
 	f.downloadErr["m2"] = context.Canceled
@@ -413,13 +415,10 @@ func TestVerboseLogsDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	var buf bytes.Buffer
-	logf := func(format string, args ...any) {
-		_, _ = fmt.Fprintf(&buf, format, args...)
-		buf.WriteByte('\n')
-	}
-	s := New(twoMessages(), j, Options{AccountDir: account, Workers: 1, PageSize: 2, Verbose: true, Logf: logf})
+	logf := slog.New(slog.NewTextHandler(&buf, nil))
+	s := New(twoMessages(), j, Options{AccountDir: account, Workers: 1, PageSize: 2, Verbose: true, Logger: logf})
 	if _, err := s.Run(context.Background(), []*layout.Node{node("0", "Inbox", 2)}); err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +433,7 @@ func TestRunCanceledContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = New(twoMessages(), j, Options{AccountDir: account}).Run(ctx, []*layout.Node{node("0", "Inbox", 2)})
@@ -503,7 +502,7 @@ func TestIncrementalStopsAtOldThread(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
+	defer func() { _ = j.Close() }()
 	f := newFake()
 	f.pages["0"] = map[int][]mailapi.Thread{
 		0: {{ID: "t1", Length: 1, Last: "m1", Folder: "0", Subject: "new", Date: 200}},

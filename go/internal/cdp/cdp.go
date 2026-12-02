@@ -106,21 +106,33 @@ func (c *Conn) Call(ctx context.Context, method string, params, out any) error {
 
 	select {
 	case res := <-ch:
-		if res.err != nil {
-			return res.err
-		}
-		if out != nil && len(res.result) > 0 {
-			if err := json.Unmarshal(res.result, out); err != nil {
-				return fmt.Errorf("cdp: decode %s result: %w", method, err)
-			}
-		}
-		return nil
+		return c.finishCall(method, res, out)
 	case <-ctx.Done():
 		c.dropWaiter(id)
 		return ctx.Err()
 	case <-c.done:
+		// The response may have been dispatched just before the connection
+		// failed; prefer it over reporting a spurious close.
+		select {
+		case res := <-ch:
+			return c.finishCall(method, res, out)
+		default:
+		}
 		return c.closedError()
 	}
+}
+
+// finishCall decodes a dispatched response.
+func (c *Conn) finishCall(method string, res callResult, out any) error {
+	if res.err != nil {
+		return res.err
+	}
+	if out != nil && len(res.result) > 0 {
+		if err := json.Unmarshal(res.result, out); err != nil {
+			return fmt.Errorf("cdp: decode %s result: %w", method, err)
+		}
+	}
+	return nil
 }
 
 // loop reads messages until the connection dies and unblocks every waiter.
