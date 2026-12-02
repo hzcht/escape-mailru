@@ -144,3 +144,12 @@ func TestCaptureRequiresLoginURL(t *testing.T) {
 		t.Fatalf("err = %v, want ErrUnavailable", err)
 	}
 }
+
+func TestCaptureCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Capture(ctx, Options{LoginURL: "https://e.mail.ru/", In: bufio.NewReader(strings.NewReader("")), Out: io.Discard})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}

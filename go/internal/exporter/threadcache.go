@@ -2,7 +2,6 @@ package exporter
 
 import (
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -18,6 +17,9 @@ const (
 	threadCacheVersion      = 1
 	maxThreadCacheEntries   = 100_000
 	maxThreadCachePerThread = 5_000
+	// threadCacheTouchInterval throttles LRU timestamp updates. A resumed run
+	// that learns nothing must not rewrite the whole file.
+	threadCacheTouchInterval = 24 * time.Hour
 )
 
 // threadCacheEntry is one expanded thread. Length and Last form the
@@ -54,28 +56,29 @@ type threadCache struct {
 // yield an empty cache.
 func loadThreadCache(accountDir string, log *slog.Logger) *threadCache {
 	c := &threadCache{
-		path:    filepath.Join(accountDir, threadCacheName),
 		entries: map[string]threadCacheEntry{},
 		log:     log,
 		now:     time.Now,
 	}
 	if accountDir == "" {
+		// No path: save stays a no-op and cannot write into the working dir.
 		return c
 	}
+	c.path = filepath.Join(accountDir, threadCacheName)
 	raw, err := os.ReadFile(c.path)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			c.warn("thread cache: read failed", err)
+			c.warn("thread cache: read failed", "path", c.path, "err", err)
 		}
 		return c
 	}
 	var file threadCacheFile
 	if err := json.Unmarshal(raw, &file); err != nil {
-		c.warn("thread cache: ignored malformed file", err)
+		c.warn("thread cache: ignored malformed file", "path", c.path, "err", err)
 		return c
 	}
 	if file.Version != threadCacheVersion {
-		c.warn("thread cache: ignored unsupported version", fmt.Errorf("version %d", file.Version))
+		c.warn("thread cache: ignored unsupported version", "path", c.path, "version", file.Version)
 		return c
 	}
 	for id, e := range file.Entries {
@@ -87,10 +90,19 @@ func loadThreadCache(accountDir string, log *slog.Logger) *threadCache {
 	return c
 }
 
-func (c *threadCache) warn(msg string, err error) {
+func (c *threadCache) warn(msg string, args ...any) {
 	if c.log != nil {
-		c.log.Warn(msg, "path", c.path, "err", err)
+		c.log.Warn(msg, args...)
 	}
+}
+
+// nowUnix returns the current time in unix seconds. It tolerates a cache built
+// without a clock, which only tests do.
+func (c *threadCache) nowUnix() int64 {
+	if c.now != nil {
+		return c.now().Unix()
+	}
+	return time.Now().Unix()
 }
 
 // lookup returns the cached expansion when the thread fingerprint matches.
@@ -103,9 +115,13 @@ func (c *threadCache) lookup(t mailapi.Thread) ([]mailapi.Message, bool) {
 	if !ok || e.Length != t.Length || e.Last != threadLast(t) {
 		return nil, false
 	}
-	e.Used = c.now().Unix()
-	c.entries[t.ID] = e
-	c.dirty = true
+	// Refresh the LRU timestamp at most once per touch interval: a run that
+	// only reuses cached threads should not rewrite the file.
+	if now := c.nowUnix(); now-e.Used >= int64(threadCacheTouchInterval/time.Second) {
+		e.Used = now
+		c.entries[t.ID] = e
+		c.dirty = true
+	}
 	return e.Messages, true
 }
 
@@ -121,7 +137,7 @@ func (c *threadCache) store(t mailapi.Thread, msgs []mailapi.Message, partial bo
 	c.entries[t.ID] = threadCacheEntry{
 		Length:   t.Length,
 		Last:     threadLast(t),
-		Used:     c.now().Unix(),
+		Used:     c.nowUnix(),
 		Messages: append([]mailapi.Message(nil), msgs...),
 	}
 	c.dirty = true
@@ -136,15 +152,11 @@ func (c *threadCache) save() {
 	c.evictTo(maxThreadCacheEntries)
 	raw, err := json.Marshal(threadCacheFile{Version: threadCacheVersion, Entries: c.entries})
 	if err != nil {
-		c.warn("thread cache: encode failed", err)
+		c.warn("thread cache: encode failed", "path", c.path, "err", err)
 		return
 	}
 	if err := fsutil.WriteFileAtomic(c.path, raw, 0o644); err != nil {
-		c.warn("thread cache: save failed", err)
-		return
-	}
-	if c.log != nil {
-		c.log.Info("thread cache saved", "threads", len(c.entries), "path", c.path)
+		c.warn("thread cache: save failed", "path", c.path, "err", err)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"mexporter/internal/journal"
 	"mexporter/internal/layout"
@@ -20,6 +21,12 @@ func TestThreadCacheRoundTrip(t *testing.T) {
 	if !c.dirty {
 		t.Fatal("store did not mark the cache dirty")
 	}
+	// store must copy the slice: mutating the caller's slice after the call
+	// must not change the cached messages, even before they reach disk.
+	msgs[0].Subject = "mutated"
+	if got, ok := c.lookup(th); !ok || got[0].Subject != "one" {
+		t.Fatalf("cached messages changed with the caller slice: %v, %v", got, ok)
+	}
 	c.save()
 	if _, err := os.Stat(filepath.Join(dir, threadCacheName)); err != nil {
 		t.Fatalf("cache file: %v", err)
@@ -30,16 +37,45 @@ func TestThreadCacheRoundTrip(t *testing.T) {
 	if !ok || len(got) != 2 || got[1].ID != "m2" {
 		t.Fatalf("lookup = %v, %v", got, ok)
 	}
-	// store must copy the slice: later API-side mutation cannot leak in.
-	msgs[0].Subject = "mutated"
-	if got[0].Subject != "one" {
-		t.Fatalf("cached subject = %q", got[0].Subject)
-	}
 	if _, ok := reloaded.lookup(mailapi.Thread{ID: "t1", Length: 3, Last: "m2"}); ok {
 		t.Fatal("length change must invalidate the entry")
 	}
 	if _, ok := reloaded.lookup(mailapi.Thread{ID: "t1", Length: 2, Last: "m3"}); ok {
 		t.Fatal("last-message change must invalidate the entry")
+	}
+}
+
+func TestThreadCacheTouchThrottling(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	c := &threadCache{entries: map[string]threadCacheEntry{}, now: func() time.Time { return now }}
+	th := mailapi.Thread{ID: "t", Length: 2, Last: "m2"}
+	c.store(th, []mailapi.Message{{ID: "m1"}, {ID: "m2"}}, false)
+	c.dirty = false // pretend the file was just written
+	if _, ok := c.lookup(th); !ok {
+		t.Fatal("lookup missed")
+	}
+	if c.dirty {
+		t.Fatal("a hit within the touch interval must not rewrite the cache")
+	}
+	now = now.Add(threadCacheTouchInterval)
+	if _, ok := c.lookup(th); !ok {
+		t.Fatal("lookup missed")
+	}
+	if !c.dirty {
+		t.Fatal("a hit after the touch interval must refresh the LRU timestamp")
+	}
+}
+
+func TestThreadCacheWithoutAccountDirWritesNothing(t *testing.T) {
+	t.Chdir(t.TempDir())
+	c := loadThreadCache("", nil)
+	if c.path != "" {
+		t.Fatalf("path = %q, want empty", c.path)
+	}
+	c.store(mailapi.Thread{ID: "t", Length: 2, Last: "m2"}, []mailapi.Message{{ID: "m1"}, {ID: "m2"}}, false)
+	c.save()
+	if _, err := os.Stat(threadCacheName); !os.IsNotExist(err) {
+		t.Fatalf("cache written to the working directory: %v", err)
 	}
 }
 

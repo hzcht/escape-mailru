@@ -965,13 +965,18 @@ func bootstrapSession(fl cliFlags) error {
 	fmt.Fprintf(os.Stderr, "Target session file: %s\n", fl.sessionPath)
 
 	r := bufio.NewReader(os.Stdin)
-	s, err := capture.Capture(context.Background(), capture.Options{
+	// Ctrl+C cancels the capture and lets the deferred browser cleanup run.
+	// The handler is removed before the manual fallback so its prompts keep the
+	// default signal behavior.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	s, err := capture.Capture(ctx, capture.Options{
 		LoginURL: fl.loginURL,
 		BaseURL:  fl.baseURL,
 		In:       r,
 		Out:      os.Stderr,
 		Logger:   logger,
 	})
+	stop()
 	if err != nil {
 		if !errors.Is(err, capture.ErrUnavailable) {
 			return err

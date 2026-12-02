@@ -305,9 +305,21 @@ func Capture(ctx context.Context, opts Options) (session.Session, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	if err := ctx.Err(); err != nil {
+		return session.Session{}, err
+	}
+	// unavailable reports a failed capture step. A canceled parent context is
+	// returned as-is, so the caller aborts instead of falling back to manual
+	// import after Ctrl+C.
+	unavailable := func(err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("%w (%v)", ErrUnavailable, err)
+	}
 	browser, err := cdp.Launch(cdp.LaunchOptions{LoginURL: opts.LoginURL})
 	if err != nil {
-		return session.Session{}, fmt.Errorf("%w (%v)", ErrUnavailable, err)
+		return session.Session{}, unavailable(err)
 	}
 	defer func() { _ = browser.Close() }()
 
@@ -315,14 +327,14 @@ func Capture(ctx context.Context, opts Options) (session.Session, error) {
 	wsURL, err := browser.Target(tctx)
 	tcancel()
 	if err != nil {
-		return session.Session{}, fmt.Errorf("%w (%v)", ErrUnavailable, err)
+		return session.Session{}, unavailable(err)
 	}
 
 	dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
 	conn, err := cdp.Dial(dctx, wsURL)
 	dcancel()
 	if err != nil {
-		return session.Session{}, fmt.Errorf("%w (%v)", ErrUnavailable, err)
+		return session.Session{}, unavailable(err)
 	}
 	defer func() { _ = conn.Close() }()
 
@@ -339,7 +351,7 @@ func Capture(ctx context.Context, opts Options) (session.Session, error) {
 	err = conn.Call(ectx, "Network.enable", nil, nil)
 	ecancel()
 	if err != nil {
-		return session.Session{}, fmt.Errorf("%w (%v)", ErrUnavailable, err)
+		return session.Session{}, unavailable(err)
 	}
 
 	_, _ = fmt.Fprintln(opts.Out, "A browser window with the login page is open.")
@@ -429,6 +441,11 @@ func finishCapture(ctx context.Context, conn *cdp.Conn, auth *capturedAuth, base
 		}
 		select {
 		case <-ctx.Done():
+			// Ctrl+C is not a capture failure: report the cancellation so the
+			// caller exits instead of falling back to manual import.
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return session.Session{}, context.Canceled
+			}
 			return session.Session{}, captureFailure(lastErr, auth)
 		case <-time.After(pollInterval):
 		}

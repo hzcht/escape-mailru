@@ -493,7 +493,9 @@ func (j *Journal) Verify(accountDir string, full bool) (VerifyReport, error) {
 		return VerifyReport{}, fmt.Errorf("REQ-EXPORT-003: resolve account dir: %w", err)
 	}
 	entries := j.Entries()
-	work := make([]Entry, 0, len(entries))
+	// Filter in place: Entries already returned a private copy, so a second
+	// slice would double peak memory on large journals.
+	work := entries[:0]
 	for _, e := range entries {
 		if e.Status == StatusDownloaded {
 			work = append(work, e)
