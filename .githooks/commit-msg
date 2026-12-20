@@ -1,0 +1,15 @@
+#!/bin/sh
+# Validate the commit message with scripts/check_commit_msg.py.
+# Enable once per clone: git config core.hooksPath .githooks
+# CI checks commit messages again, so --no-verify is only for local emergencies.
+hook_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python=""
+if command -v python >/dev/null 2>&1 && python -c "" >/dev/null 2>&1; then
+    python=python
+elif command -v python3 >/dev/null 2>&1 && python3 -c "" >/dev/null 2>&1; then
+    python=python3
+else
+    echo "commit-msg: python not found; skipping commit message check" >&2
+    exit 0
+fi
+exec "$python" "$hook_dir/../scripts/check_commit_msg.py" --allow-fixup "$1"
