@@ -1,18 +1,16 @@
 <#
 .SYNOPSIS
-  Builds mexporter release archives for GitHub Releases.
+  Builds mexporter release archives and checksums for GitHub Releases.
 
 .DESCRIPTION
-  Cross-compiles the CLI for windows/amd64 and linux/amd64 with CGO disabled,
-  stages each binary together with README.md, a ready-to-use mexporter.json
-  (copied from mexporter.example.json) and empty session/ + mail-export/
-  folders, then packs:
-    dist/mexporter-<version>-windows-x64.zip
-    dist/mexporter-<version>-linux-x64.tar.gz
+  Cross-compiles the CLI for Windows, Linux and macOS (amd64/arm64) with CGO
+  disabled. Each archive contains the binary, README.md, LICENSE, CHANGELOG.md,
+  CONTRIBUTING.md, a ready-to-use mexporter.json, scripts/ and empty session/
+  and mail-export/ directories. SHA256SUMS.txt is written next to the archives.
 
 .EXAMPLE
   .\scripts\package-release.ps1
-  .\scripts\package-release.ps1 -Version v1.2.3
+  .\scripts\package-release.ps1 -Version v2.0.0
 #>
 param(
     [string]$Version = ''
@@ -22,23 +20,39 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 if ($Version -eq '') {
-    $Version = git -C $root describe --tags --always
+    $Version = git -C $root describe --tags --always --dirty
     if (-not $Version) { $Version = 'dev' }
 }
 
-$goDir   = Join-Path $root 'go'
-$dist    = Join-Path $root 'dist'
-$example = Join-Path $root 'mexporter.example.json'
-$readme  = Join-Path $root 'README.md'
+$goDir    = Join-Path $root 'go'
+$dist     = Join-Path $root 'dist'
+$example  = Join-Path $root 'mexporter.example.json'
+$stageRoot = Join-Path ([IO.Path]::GetTempPath()) ("mexporter-stage-" + [guid]::NewGuid().ToString('N'))
+
+$required = @('README.md', 'LICENSE', 'CHANGELOG.md', 'CONTRIBUTING.md', 'mexporter.example.json',
+    'scripts/migrate_to_imap.py', 'scripts/check_commit_msg.py', 'scripts/README.md')
+foreach ($rel in $required) {
+    if (-not (Test-Path -LiteralPath (Join-Path $root $rel))) {
+        throw "Missing required release file: $rel"
+    }
+}
 
 Remove-Item $dist -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
+New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
 
 function New-Stage([string]$name) {
-    $stage = Join-Path $dist "stage/$name"
+    $stage = Join-Path $stageRoot $name
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    Copy-Item $readme $stage
+    foreach ($file in @('README.md', 'LICENSE', 'CHANGELOG.md', 'CONTRIBUTING.md')) {
+        Copy-Item (Join-Path $root $file) (Join-Path $stage $file)
+    }
     Copy-Item $example (Join-Path $stage 'mexporter.json')
+    $scriptsDir = Join-Path $stage 'scripts'
+    New-Item -ItemType Directory -Force -Path $scriptsDir | Out-Null
+    foreach ($file in @('migrate_to_imap.py', 'check_commit_msg.py', 'README.md')) {
+        Copy-Item (Join-Path $root "scripts/$file") (Join-Path $scriptsDir $file)
+    }
     foreach ($dir in @('session', 'mail-export')) {
         $path = Join-Path $stage $dir
         New-Item -ItemType Directory -Force -Path $path | Out-Null
@@ -62,17 +76,50 @@ function Build-Go([string]$goos, [string]$goarch, [string]$out) {
     }
 }
 
-$winStage = New-Stage 'windows-x64'
-Build-Go 'windows' 'amd64' (Join-Path $winStage 'mexporter.exe')
-$winZip = Join-Path $dist "mexporter-$Version-windows-x64.zip"
-Compress-Archive -Path (Join-Path $winStage '*') -DestinationPath $winZip -Force
+function New-Zip([string]$stage, [string]$out) {
+    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $out -Force
+}
 
-$linStage = New-Stage 'linux-x64'
-Build-Go 'linux' 'amd64' (Join-Path $linStage 'mexporter')
-$linTar = Join-Path $dist "mexporter-$Version-linux-x64.tar.gz"
-tar -czf $linTar -C $linStage mexporter README.md mexporter.json session mail-export
-if ($LASTEXITCODE -ne 0) { throw "tar failed (exit $LASTEXITCODE)" }
+function New-TarGz([string]$stage, [string]$out) {
+    tar -czf $out -C $stage .
+    if ($LASTEXITCODE -ne 0) { throw "tar failed for $out (exit $LASTEXITCODE)" }
+}
+
+$targets = @(
+    @{ Name = 'windows-x64';  GOOS = 'windows'; GOARCH = 'amd64'; Binary = 'mexporter.exe'; Pack = 'zip' },
+    @{ Name = 'linux-x64';    GOOS = 'linux';   GOARCH = 'amd64'; Binary = 'mexporter';     Pack = 'tar' },
+    @{ Name = 'linux-arm64';  GOOS = 'linux';   GOARCH = 'arm64'; Binary = 'mexporter';     Pack = 'tar' },
+    @{ Name = 'macos-x64';    GOOS = 'darwin';  GOARCH = 'amd64'; Binary = 'mexporter';     Pack = 'tar' },
+    @{ Name = 'macos-arm64';  GOOS = 'darwin';  GOARCH = 'arm64'; Binary = 'mexporter';     Pack = 'tar' }
+)
+
+$archives = @()
+try {
+    foreach ($target in $targets) {
+        $stage = New-Stage $target.Name
+        Build-Go $target.GOOS $target.GOARCH (Join-Path $stage $target.Binary)
+        if ($target.Pack -eq 'zip') {
+            $archive = Join-Path $dist "mexporter-$Version-$($target.Name).zip"
+            New-Zip $stage $archive
+        }
+        else {
+            $archive = Join-Path $dist "mexporter-$Version-$($target.Name).tar.gz"
+            New-TarGz $stage $archive
+        }
+        $archives += $archive
+    }
+
+    $lines = foreach ($archive in $archives) {
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+        "$hash  $(Split-Path -Leaf $archive)"
+    }
+    $checksumPath = Join-Path $dist 'SHA256SUMS.txt'
+    [IO.File]::WriteAllText($checksumPath, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+}
+finally {
+    Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host "Built release archives (version $Version):"
-Write-Host "  $winZip"
-Write-Host "  $linTar"
+foreach ($archive in $archives) { Write-Host "  $archive" }
+Write-Host "  $checksumPath"
