@@ -24,8 +24,8 @@ func (s *Service) enumerateFolder(ctx context.Context, node *layout.Node, emit f
 	folderID := node.ID.String()
 	seenThreads := make(map[string]struct{})
 	stale := 0
-	// Keep enumeration strictly ascending. Incremental only filters messages
-	// already covered by Since; it must not reverse pagination.
+	// Keep enumeration strictly ascending. Incremental runs filter messages
+	// already covered by Since in matchesFilter; pagination never reverses.
 	order := mailapi.OrderAsc
 	for offset := 0; offset <= s.opts.MaxEnumerationOffset; {
 		body, err := s.api.ListPage(ctx, folderID, offset, s.opts.PageSize, order)

@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,10 +14,9 @@ import (
 	"time"
 
 	"mexporter/internal/config"
-
+	"mexporter/internal/fsutil"
 	"mexporter/internal/journal"
 	"mexporter/internal/layout"
-
 	"mexporter/internal/mbox"
 	"mexporter/internal/session"
 )
@@ -37,6 +38,9 @@ func runToMbox(fl cliFlags) int {
 		email = sess.Email
 	}
 	accountDir := filepath.Join(cfg.OutDir, layout.SanitizeName(email, 80))
+	if _, err := os.Stat(accountDir); err != nil {
+		return fail(fmt.Errorf("to-mbox: account directory: %w", err))
+	}
 	j, err := journal.OpenReadOnly(accountDir, email)
 	if err != nil {
 		return fail(err)
@@ -130,7 +134,8 @@ func entryTime(e journal.Entry) time.Time {
 	return time.Unix(0, 0).UTC()
 }
 
-// writeMbox writes one folder's messages into an mbox file atomically.
+// writeMbox writes one folder's messages into an mbox file atomically. Files
+// are streamed, so a folder with large messages does not need them in memory.
 func writeMbox(accountDir, dest string, entries []journal.Entry) error {
 	tmp, err := os.CreateTemp(filepath.Dir(dest), ".mbox-*.tmp")
 	if err != nil {
@@ -146,25 +151,7 @@ func writeMbox(accountDir, dest string, entries []journal.Entry) error {
 	}()
 	w := bufio.NewWriter(tmp)
 	for _, e := range entries {
-		src, err := safeJournalDest(accountDir, e.Dest)
-		if err != nil {
-			return err
-		}
-		raw, err := os.ReadFile(src) // #nosec G304 -- safeJournalDest proved src stays below the account dir.
-		if err != nil {
-			return fmt.Errorf("read %s: %w", e.Dest, err)
-		}
-		if e.Size > 0 && int64(len(raw)) != e.Size {
-			return fmt.Errorf("size mismatch for %s: journal=%d file=%d", e.Dest, e.Size, len(raw))
-		}
-		if e.SHA256 != "" {
-			sum := sha256.Sum256(raw)
-			got := hex.EncodeToString(sum[:])
-			if !strings.EqualFold(got, e.SHA256) {
-				return fmt.Errorf("sha256 mismatch for %s: journal=%s file=%s", e.Dest, e.SHA256, got)
-			}
-		}
-		if err := mbox.Write(w, e.Sender, entryTime(e), raw); err != nil {
+		if err := appendMboxEntry(w, accountDir, e); err != nil {
 			return err
 		}
 	}
@@ -181,7 +168,48 @@ func writeMbox(accountDir, dest string, entries []journal.Entry) error {
 		return err
 	}
 	ok = true
-	syncMboxDir(filepath.Dir(dest))
+	fsutil.SyncDir(filepath.Dir(dest))
+	return nil
+}
+
+type hashingReader struct {
+	r io.Reader
+	h hash.Hash
+	n int64
+}
+
+func (r *hashingReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.n += int64(n)
+		_, _ = r.h.Write(p[:n])
+	}
+	return n, err
+}
+
+func appendMboxEntry(w io.Writer, accountDir string, e journal.Entry) error {
+	src, err := safeJournalDest(accountDir, e.Dest)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(src) // #nosec G304 -- safeJournalDest proved src stays below the account dir.
+	if err != nil {
+		return fmt.Errorf("read %s: %w", e.Dest, err)
+	}
+	defer func() { _ = f.Close() }()
+	hr := &hashingReader{r: f, h: sha256.New()}
+	if err := mbox.WriteReader(w, e.Sender, entryTime(e), hr); err != nil {
+		return err
+	}
+	if e.Size > 0 && hr.n != e.Size {
+		return fmt.Errorf("size mismatch for %s: journal=%d file=%d", e.Dest, e.Size, hr.n)
+	}
+	if e.SHA256 != "" {
+		got := hex.EncodeToString(hr.h.Sum(nil))
+		if !strings.EqualFold(got, e.SHA256) {
+			return fmt.Errorf("sha256 mismatch for %s: journal=%s file=%s", e.Dest, e.SHA256, got)
+		}
+	}
 	return nil
 }
 
@@ -191,13 +219,4 @@ func safeJournalDest(accountDir, dest string) (string, error) {
 		return "", fmt.Errorf("unsafe journal dest %q", dest)
 	}
 	return filepath.Join(accountDir, clean), nil
-}
-
-func syncMboxDir(dir string) {
-	f, err := os.Open(dir) // #nosec G304 -- dir is the output directory being fsynced.
-	if err != nil {
-		return
-	}
-	_ = f.Sync()
-	_ = f.Close()
 }

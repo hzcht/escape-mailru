@@ -2,6 +2,7 @@ package mbox
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -76,5 +77,52 @@ func TestWritePreservesCRLF(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "line1\r\nline2\r\n") {
 		t.Fatalf("CRLF not preserved: %q", buf.String())
+	}
+}
+
+func TestWriteReaderMatchesWrite(t *testing.T) {
+	raw := []byte("Subject: x\n\nFrom line\n>From quoted\nbody")
+	when := time.Date(2026, 11, 19, 10, 30, 0, 0, time.UTC)
+	var want, got bytes.Buffer
+	if err := Write(&want, "sender@example.test", when, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteReader(&got, "sender@example.test", when, bytes.NewReader(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != want.String() {
+		t.Fatalf("WriteReader = %q, want %q", got.String(), want.String())
+	}
+}
+
+func TestWriteReaderEmptyMessage(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteReader(&buf, "s", time.Unix(0, 0), bytes.NewReader(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(buf.String(), "\n\n") {
+		t.Fatalf("missing blank separator: %q", buf.String())
+	}
+}
+
+type failingReader struct {
+	data []byte
+	sent bool
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if r.sent {
+		return 0, errors.New("read failed")
+	}
+	r.sent = true
+	n := copy(p, r.data)
+	return n, nil
+}
+
+func TestWriteReaderPropagatesReadError(t *testing.T) {
+	var buf bytes.Buffer
+	err := WriteReader(&buf, "s", time.Now(), &failingReader{data: []byte("Subject: x\n\n")})
+	if err == nil || !strings.Contains(err.Error(), "read failed") {
+		t.Fatalf("err = %v", err)
 	}
 }

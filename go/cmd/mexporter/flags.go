@@ -132,7 +132,7 @@ func newFlagSet(fl *cliFlags) *flag.FlagSet {
 	fs.BoolVar(&fl.verbose, "v", false, "log every downloaded message")
 	fs.BoolVar(&fl.quiet, "q", false, "suppress informational log output (fatal errors are still printed)")
 	fs.BoolVar(&fl.noTUI, "no-tui", false, "use config folders without the selector")
-	fs.BoolVar(&fl.initSession, "init-session", false, "create or replace the session file via guided manual login/import")
+	fs.BoolVar(&fl.initSession, "init-session", false, "create or replace the session file via browser capture (manual JSON import as fallback)")
 	fs.BoolVar(&fl.refreshSession, "refresh-session", false, "refresh the web-session token from the mail UI using the stored cookies")
 	fs.BoolVar(&fl.redownload, "redownload", false, "redownload all messages regardless of journal")
 	fs.StringVar(&fl.since, "since", "", "export messages dated at or after this RFC3339 time")

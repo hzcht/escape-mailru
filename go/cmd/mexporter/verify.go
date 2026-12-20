@@ -9,10 +9,8 @@ import (
 	"time"
 
 	"mexporter/internal/config"
-
 	"mexporter/internal/journal"
 	"mexporter/internal/layout"
-
 	"mexporter/internal/session"
 )
 

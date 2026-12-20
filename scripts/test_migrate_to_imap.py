@@ -1,10 +1,12 @@
 """Тесты чистых функций мигратора (без сети и IMAP)."""
 
 import importlib.util
+import sys
 import unittest
 from email.parser import BytesHeaderParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 MODULE_PATH = Path(__file__).with_name("migrate_to_imap.py")
 SPEC = importlib.util.spec_from_file_location("migrate_to_imap", MODULE_PATH)
@@ -172,6 +174,52 @@ class DateTests(unittest.TestCase):
             )
         self.assertEqual(prepared, raw)
         self.assertIn("2021", internaldate)
+
+
+class SecurityDefaultsTests(unittest.TestCase):
+    def test_ssl_defaults_by_port(self):
+        self.assertTrue(migrate.resolve_ssl(993, None))
+        self.assertFalse(migrate.resolve_ssl(143, None))
+        self.assertFalse(migrate.resolve_ssl(993, False))
+        self.assertTrue(migrate.resolve_ssl(143, True))
+
+    def test_password_priority(self):
+        never_prompt = lambda _prompt: self.fail("prompt should not be called")
+        self.assertEqual(
+            migrate.resolve_password(
+                "from-config",
+                env={"MIGRATE_IMAP_PASSWORD": "from-env"},
+                prompt=never_prompt,
+            ),
+            "from-env",
+        )
+        self.assertEqual(
+            migrate.resolve_password("from-config", env={}, prompt=never_prompt),
+            "from-config",
+        )
+        self.assertEqual(
+            migrate.resolve_password("", env={}, prompt=lambda _prompt: "typed"),
+            "typed",
+        )
+
+    def test_password_prompt_cancel_returns_empty(self):
+        def cancel(_prompt):
+            raise EOFError
+
+        self.assertEqual(migrate.resolve_password("", env={}, prompt=cancel), "")
+
+    def test_parse_args_rejects_password_flag(self):
+        with mock.patch.object(sys, "argv", ["migrate_to_imap.py", "--password", "x"]):
+            with self.assertRaises(SystemExit):
+                migrate.parse_args()
+
+    def test_parse_args_accepts_no_ssl(self):
+        with mock.patch.object(
+            sys, "argv", ["migrate_to_imap.py", "--server", "imap.test", "--no-ssl"]
+        ):
+            args = migrate.parse_args()
+        self.assertIs(args.ssl, False)
+        self.assertEqual(args.server, "imap.test")
 
 
 class JournalTests(unittest.TestCase):

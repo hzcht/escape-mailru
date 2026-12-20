@@ -537,7 +537,7 @@ func TestIncrementalStopsAtOldThread(t *testing.T) {
 	}
 	f.data["m1"] = []byte(validEml)
 	f.data["m2"] = []byte(validEml)
-	s := New(f, j, Options{AccountDir: account, Workers: 1, PageSize: 1, Incremental: true, Since: 150})
+	s := New(f, j, Options{AccountDir: account, Workers: 1, PageSize: 1, Since: 150})
 	sum, err := s.Run(context.Background(), []*layout.Node{node("0", "Inbox", 2)})
 	if err != nil {
 		t.Fatal(err)

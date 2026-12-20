@@ -18,7 +18,6 @@ import (
 	"mexporter/internal/journal"
 	"mexporter/internal/layout"
 	"mexporter/internal/mailapi"
-
 	"mexporter/internal/session"
 	"mexporter/internal/tui"
 	"mexporter/internal/util"
@@ -157,7 +156,6 @@ func execute(ctx context.Context, cli *mailapi.Client, nodes []*layout.Node, ids
 		Until:         until,
 		From:          fl.from,
 		Subject:       fl.subject,
-		Incremental:   fl.incremental,
 		Logger:        logger,
 	}
 	if !fl.quiet {

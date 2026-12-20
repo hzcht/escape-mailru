@@ -17,9 +17,7 @@ import (
 	"time"
 
 	"mexporter/internal/capture"
-
 	"mexporter/internal/mailapi"
-
 	"mexporter/internal/session"
 )
 

@@ -2,17 +2,25 @@
 package mbox
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 )
 
-// Write appends one message in mboxrd format: a "From " envelope line, the raw
-// message bytes, escaping mbox From lines, and a trailing blank line. All bytes
-// except mbox escaping and newline separation are preserved; CRLF stays CRLF.
+// Write appends one message in mboxrd format. See WriteReader for details.
 func Write(w io.Writer, sender string, when time.Time, raw []byte) error {
+	return WriteReader(w, sender, when, bytes.NewReader(raw))
+}
+
+// WriteReader appends one message in mboxrd format from r without loading the
+// whole message into memory: a "From " envelope line, the raw message bytes
+// with mbox From lines escaped, and a trailing blank line. All bytes except
+// mbox escaping and newline separation are preserved; CRLF stays CRLF.
+func WriteReader(w io.Writer, sender string, when time.Time, r io.Reader) error {
 	from := sanitizeSender(sender)
 	if from == "" {
 		from = "unknown"
@@ -21,13 +29,34 @@ func Write(w io.Writer, sender string, when time.Time, raw []byte) error {
 	if _, err := fmt.Fprintf(w, "From %s %s\n", from, ts); err != nil {
 		return err
 	}
-	if err := writeEscaped(w, raw); err != nil {
-		return err
+	br := bufio.NewReader(r)
+	var last byte
+	hasData := false
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			hasData = true
+			last = line[len(line)-1]
+			if hasFromPrefix(line) {
+				if _, werr := w.Write([]byte(">")); werr != nil {
+					return werr
+				}
+			}
+			if _, werr := w.Write(line); werr != nil {
+				return werr
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return err
+		}
 	}
-	// mboxrd requires a blank line between messages. If raw does not end with
-	// a newline, add one to terminate it before the separator.
+	// mboxrd requires a blank line between messages. If the message does not
+	// end with a newline, add one to terminate it before the separator.
 	separator := "\n"
-	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+	if !hasData || last != '\n' {
 		separator = "\n\n"
 	}
 	if _, err := io.WriteString(w, separator); err != nil {
@@ -47,31 +76,6 @@ func sanitizeSender(sender string) string {
 		}
 	}
 	return strings.Join(strings.Fields(b.String()), " ")
-}
-
-// writeEscaped writes raw with mboxrd From escaping applied line by line.
-func writeEscaped(w io.Writer, raw []byte) error {
-	rest := raw
-	for len(rest) > 0 {
-		i := bytes.IndexByte(rest, '\n')
-		var line []byte
-		if i < 0 {
-			line = rest
-			rest = nil
-		} else {
-			line = rest[:i+1] // include the newline
-			rest = rest[i+1:]
-		}
-		if hasFromPrefix(line) {
-			if _, err := w.Write([]byte(">")); err != nil {
-				return err
-			}
-		}
-		if _, err := w.Write(line); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func hasFromPrefix(line []byte) bool {

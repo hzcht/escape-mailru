@@ -5,13 +5,15 @@
 # Usage:
 #   python migrate_to_imap.py --config config.json
 #
-# Or with CLI arguments:
-#   python migrate_to_imap.py --server imap.example.com --port 993 --login user@example.com --password "<password>" --folder "C:\path\to\exported-mail\Inbox"
+# Or with CLI arguments (the password is read from MIGRATE_IMAP_PASSWORD,
+# config.json, or an interactive prompt):
+#   python migrate_to_imap.py --server imap.example.com --port 993 --login user@example.com --folder "C:\path\to\exported-mail\Inbox"
 #
 # Requires: Python 3 standard library (imaplib, email, argparse, json, pathlib, etc.).
 
 import argparse
 import base64
+import getpass
 import hashlib
 import imaplib
 import os
@@ -304,23 +306,17 @@ def parse_args():
     parser.add_argument(
         "--server",
         type=str,
-        default="imap.example.com",
-        help="IMAP сервер (по умолчанию: imap.example.com)",
+        default="",
+        help="IMAP сервер (обязателен, если не задан в --config)",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=993,
-        help="Порт IMAP (993 для SSL, 143 для plain) (по умолчанию: 993)",
+        default=None,
+        help="Порт IMAP (по умолчанию: 993 для SSL, 143 для plain)",
     )
     parser.add_argument(
         "--login", type=str, default="", help="Email логин (если не указан — из config)"
-    )
-    parser.add_argument(
-        "--password",
-        type=str,
-        default="",
-        help="Email пароль (если не указан — из config)",
     )
     parser.add_argument(
         "--folder",
@@ -366,13 +362,21 @@ def parse_args():
         action="store_true",
         help="Выводить диагностические строки также в консоль",
     )
-    parser.add_argument(
-        "--ssl", action="store_true", help="Использовать SSL/TLS соединение (порт 993)"
+    tls = parser.add_mutually_exclusive_group()
+    tls.add_argument(
+        "--ssl",
+        dest="ssl",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Использовать SSL/TLS (по умолчанию включён для порта 993)",
     )
-    parser.add_argument(
+    tls.add_argument(
         "--no-ssl",
-        action="store_true",
-        help="Использовать нешифрованное соединение (порт 143)",
+        dest="ssl",
+        action="store_const",
+        const=False,
+        help="Использовать нешифрованное соединение (по умолчанию для порта 143)",
     )
     parser.add_argument(
         "--keep-bytes",
@@ -383,6 +387,28 @@ def parse_args():
         ),
     )
     return parser.parse_args()
+
+
+def resolve_ssl(port, ssl_flag):
+    """TLS is on by default for port 993 and off for plain ports like 143."""
+    if ssl_flag is not None:
+        return ssl_flag
+    return port == 993
+
+
+def resolve_password(config_password, env=None, prompt=None):
+    """Password from MIGRATE_IMAP_PASSWORD, config, or an interactive prompt."""
+    env = os.environ if env is None else env
+    if env.get("MIGRATE_IMAP_PASSWORD"):
+        return env["MIGRATE_IMAP_PASSWORD"]
+    if config_password:
+        return config_password
+    if prompt is None:
+        prompt = getpass.getpass
+    try:
+        return prompt("IMAP пароль: ")
+    except (EOFError, KeyboardInterrupt):
+        return ""
 
 
 def load_config(config_path):
@@ -547,6 +573,44 @@ def main():
     args = parse_args()
     VERBOSE = args.verbose
 
+    # Загрузка конфига если указан; аргументы CLI имеют приоритет.
+    config = {}
+    if args.config:
+        config = load_config(args.config)
+        if not args.login and config.get("login"):
+            args.login = config["login"]
+        if not args.folder and config.get("eml_folder"):
+            args.folder = config["eml_folder"]
+        if not args.server and config.get("server"):
+            args.server = config["server"]
+        if args.port is None and config.get("port"):
+            args.port = config["port"]
+    if args.port is None:
+        args.port = 993
+    if not args.server:
+        print("Сервер не указан. Используйте --server или настройте config.json")
+        sys.exit(1)
+    if not args.login:
+        print("Логин не указан. Используйте --login или настройте config.json")
+        sys.exit(1)
+    if not args.folder:
+        args.folder = "."
+    password = resolve_password(config.get("password"))
+    if not password:
+        print(
+            "Пароль не указан. Задайте MIGRATE_IMAP_PASSWORD или поле password в config.json"
+        )
+        sys.exit(1)
+
+    use_ssl = resolve_ssl(args.port, args.ssl)
+    login = args.login
+
+    # Находим .eml файлы до открытия журнала и лога.
+    eml_files = find_eml_files(args.folder)
+    if not eml_files:
+        print("Файлов для миграции не найдено — выход.")
+        sys.exit(0)
+
     # Добавляем суффикс контекста (server_login_mailbox) к именам файлов по умолчанию,
     # чтобы параллельные запуски для разных ящиков писали в разные файлы.
     # Пользователь, явно передавший --log/--state, получит свои файлы без суффикса.
@@ -571,43 +635,6 @@ def main():
     log_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     LOG_FILE = open(log_path, "a", encoding="utf-8")
-
-    # Загрузка конфига если указан
-    config = None
-    if args.config:
-        config = load_config(args.config)
-        # Переопределение аргументами из командной строки
-        if not args.login and config.get("login"):
-            args.login = config["login"]
-        if not args.password and config.get("password"):
-            args.password = config["password"]
-        if not args.folder and config.get("eml_folder"):
-            args.folder = config["eml_folder"]
-        if not args.server and config.get("server"):
-            args.server = config["server"]
-        if not args.port and config.get("port"):
-            args.port = config["port"]
-
-    # Определяем SSL
-    use_ssl = args.ssl
-    if args.no_ssl:
-        use_ssl = False
-    elif args.port == 143 and not args.ssl and not args.no_ssl:
-        use_ssl = False  # default for 143
-
-    # Определяем логин/пароль
-    login = args.login
-    password = args.password
-
-    if not login:
-        print("❌ Логин не указан. Используйте --login или настройте config.json")
-        sys.exit(1)
-
-    # Находим .eml файлы
-    eml_files = find_eml_files(args.folder)
-    if not eml_files:
-        print("ℹ️ Файлов для миграции не найдено — выход.")
-        sys.exit(0)
 
     # Подключение к IMAP
     mail = connect_imap(args.server, args.port, use_ssl, args.timeout)

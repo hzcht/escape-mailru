@@ -76,9 +76,6 @@ type Options struct {
 	Until   int64
 	From    string
 	Subject string
-	// Incremental enumerates newest-first and stops at the first thread older
-	// than Since, so a scheduled run only walks the newest messages.
-	Incremental bool
 	// MaxEnumerationOffset caps the enumeration offset per folder (0 uses the
 	// built-in default). Very large mailboxes can raise it.
 	MaxEnumerationOffset int
