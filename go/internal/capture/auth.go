@@ -238,10 +238,3 @@ func captureParams(raw string) url.Values {
 	}
 	return nil
 }
-
-// Capture opens a debuggable browser, waits for the user to sign in, and reads
-// the session out of the browser's own traffic. opts.In is shared with the
-// caller so that a fallback import never loses buffered input.
-//
-// It returns an error wrapping ErrUnavailable when the session could not be
-// captured; the caller then falls back to manual JSON import.

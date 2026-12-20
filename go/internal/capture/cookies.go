@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"mexporter/internal/cdp"
-
 	"mexporter/internal/session"
 )
 
@@ -21,7 +19,7 @@ type devtoolsCookie struct {
 // browserCookies reads every cookie from the browser and keeps the ones the
 // API accepts. Both storage methods return the same shape, so the older one is
 // used as a fallback for builds that dropped it.
-func browserCookies(ctx context.Context, conn *cdp.Conn) ([]session.Cookie, error) {
+func browserCookies(ctx context.Context, conn devtoolsConn) ([]session.Cookie, error) {
 	var res struct {
 		Cookies []devtoolsCookie `json:"cookies"`
 	}

@@ -21,23 +21,42 @@ func repoFile(t *testing.T, name string) string {
 }
 
 // TestReadmeDocumentsFlags keeps the flag table in README.md in sync with the
-// real command line surface: every defined flag must be named there.
+// real command line surface in both directions: every defined flag must be
+// named there, and the documented flag table must not list removed flags.
 func TestReadmeDocumentsFlags(t *testing.T) {
 	readme := repoFile(t, "README.md")
+	defined := make(map[string]bool)
 	var fl cliFlags
 	newFlagSet(&fl).VisitAll(func(f *flag.Flag) {
+		defined[f.Name] = true
 		if !strings.Contains(readme, "`-"+f.Name+"`") {
 			t.Errorf("flag -%s is missing from README.md", f.Name)
 		}
 	})
+	documented := make(map[string]bool)
+	for _, m := range readmeFlagRow.FindAllStringSubmatch(readme, -1) {
+		name := strings.TrimPrefix(m[1], "-")
+		documented[name] = true
+		if !defined[name] {
+			t.Errorf("README.md documents unknown flag -%s", name)
+		}
+	}
+	if len(documented) < 20 {
+		t.Fatalf("found only %d documented flags; the README table parser is probably broken", len(documented))
+	}
 }
 
-var pyLongOption = regexp.MustCompile(`"(--[a-z][a-z-]*)"`)
+var (
+	readmeFlagRow = regexp.MustCompile("(?m)^\\|\\s*`(-[a-z0-9][a-z0-9-]*)`")
+	pyLongOption  = regexp.MustCompile(`"(--[a-z][a-z-]*)"`)
+	mdLongOption  = regexp.MustCompile("`(--[a-z][a-z-]*)`")
+)
 
 // TestScriptsReadmeDocumentsArguments keeps scripts/README.md in sync with the
-// migration script: every long option it accepts must be documented.
+// Python scripts in both directions.
 func TestScriptsReadmeDocumentsArguments(t *testing.T) {
 	script := repoFile(t, filepath.Join("scripts", "migrate_to_imap.py"))
+	checkScript := repoFile(t, filepath.Join("scripts", "check_commit_msg.py"))
 	doc := repoFile(t, filepath.Join("scripts", "README.md"))
 	seen := make(map[string]bool)
 	for _, m := range pyLongOption.FindAllStringSubmatch(script, -1) {
@@ -52,5 +71,16 @@ func TestScriptsReadmeDocumentsArguments(t *testing.T) {
 	// Guard against a regex that silently matches nothing.
 	if len(seen) < 10 {
 		t.Fatalf("found only %d long options in the script; the parser regex is probably broken", len(seen))
+	}
+	documented := make(map[string]bool)
+	for _, m := range mdLongOption.FindAllStringSubmatch(doc, -1) {
+		documented[m[1]] = true
+		quoted := `"` + m[1] + `"`
+		if !strings.Contains(script, quoted) && !strings.Contains(checkScript, quoted) {
+			t.Errorf("scripts/README.md documents unknown argument %s", m[1])
+		}
+	}
+	if len(documented) < 10 {
+		t.Fatalf("found only %d documented long options; the scripts/README parser is probably broken", len(documented))
 	}
 }

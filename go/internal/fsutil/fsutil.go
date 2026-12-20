@@ -12,43 +12,30 @@ import (
 	"time"
 )
 
+type tempFile interface {
+	io.Writer
+	Name() string
+	Chmod(os.FileMode) error
+	Sync() error
+	Close() error
+}
+
+// createTemp is a variable so tests can inject failures from the temp-file
+// lifecycle (chmod, sync, close) that are not reproducible on every platform.
+var createTemp = func(dir, pattern string) (tempFile, error) {
+	return os.CreateTemp(dir, pattern)
+}
+
 // WriteFileAtomic writes data to path atomically. It creates a temporary
 // sibling file in the same directory, applies perm, writes and fsyncs the
 // file, closes it, renames it onto path, and fsyncs the directory
 // (best-effort: directory fsync is not supported everywhere, e.g. Windows).
 // If anything fails before the rename, the temp file is removed.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".part-*")
-	if err != nil {
+	return WriteStreamAtomic(path, perm, func(w io.Writer) error {
+		_, err := w.Write(data)
 		return err
-	}
-	name := tmp.Name()
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(name)
-		return err
-	}
-	if err := os.Rename(name, path); err != nil {
-		_ = os.Remove(name)
-		return err
-	}
-	SyncDir(dir)
-	return nil
+	})
 }
 
 // WriteStreamAtomic writes a file atomically from a stream: the callback writes
@@ -57,7 +44,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 // the temp file, so a rejected payload never replaces the destination.
 func WriteStreamAtomic(path string, perm os.FileMode, write func(io.Writer) error) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".part-*")
+	tmp, err := createTemp(dir, ".part-*")
 	if err != nil {
 		return err
 	}

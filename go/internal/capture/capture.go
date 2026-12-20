@@ -6,6 +6,7 @@ package capture
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,13 +15,19 @@ import (
 	"time"
 
 	"mexporter/internal/cdp"
-
 	"mexporter/internal/session"
 )
 
 // ErrUnavailable marks a failure that must fall back to manual import. The
 // wrapped text explains the reason to the user.
 var ErrUnavailable = errors.New("automatic session capture is unavailable")
+
+// devtoolsConn is the subset of cdp.Conn used during session capture.
+type devtoolsConn interface {
+	Call(ctx context.Context, method string, params, out any) error
+	SetEventHandler(func(method string, params json.RawMessage))
+	Close() error
+}
 
 // Options configures one capture attempt.
 type Options struct {
@@ -46,16 +53,12 @@ const (
 	defaultAPIBase       = "https://e.mail.ru/api/v1/"
 )
 
-// capturedAuth collects credentials from DevTools network events.
-//
-// The mail API carries access_token, email and csrf_token in the query string
-// of every request, so watching request URLs is enough; nothing has to be read
-// out of the browser profile.
-//
-// A page also issues requests with a guest token (the "anonym." prefix) before
-// the user signs in, and the signed-in mailbox uses a different token. Tokens
-// are therefore collected instead of remembered first-wins, and the caller
-// checks them against the API rather than trusting whichever arrived first.
+// capturedAuth collects credential candidates from DevTools network events:
+// the web-session token from the mail UI bootstrap, plus legacy access_token,
+// e-mail and csrf_token values seen in request URLs and bodies. A page also
+// issues requests with a guest token (the "anonym." prefix) before the user
+// signs in, so tokens are collected and ranked instead of remembered
+// first-wins; the caller validates them against the API before saving.
 func Capture(ctx context.Context, opts Options) (session.Session, error) {
 	if opts.In == nil {
 		opts.In = bufio.NewReader(strings.NewReader(""))
@@ -128,7 +131,7 @@ func Capture(ctx context.Context, opts Options) (session.Session, error) {
 // tokens against the mail API, retrying while the browser finishes signing in.
 // The e-mail address is asked for only when it never showed up in the traffic,
 // so the common case needs no typing at all.
-func finishCapture(ctx context.Context, conn *cdp.Conn, auth *capturedAuth, baseURL string, r *bufio.Reader, out io.Writer) (session.Session, error) {
+func finishCapture(ctx context.Context, conn devtoolsConn, auth *capturedAuth, baseURL string, r *bufio.Reader, out io.Writer) (session.Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, authWaitTimeout)
 	defer cancel()
 
@@ -223,7 +226,3 @@ func captureFailure(last error, auth *capturedAuth) error {
 	return fmt.Errorf("%w (timed out after %s waiting for the browser to authenticate; tokens came from %s)",
 		ErrUnavailable, authWaitTimeout, auth.hostSummary())
 }
-
-// verifyWebCaptured builds a session from the browser cookies and the token
-// the mail UI embeds into its inbox page. This is the normal path: the API
-// authorizes cookie-based sessions with that token, not with access_token.

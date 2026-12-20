@@ -5,12 +5,11 @@ import (
 	"errors"
 	"time"
 
-	"mexporter/internal/cdp"
 	"mexporter/internal/mailapi"
 	"mexporter/internal/session"
 )
 
-func verifyWebCaptured(ctx context.Context, conn *cdp.Conn, baseURL string) (session.Session, error) {
+func verifyWebCaptured(ctx context.Context, conn devtoolsConn, baseURL string) (session.Session, error) {
 	cookies, err := browserCookies(ctx, conn)
 	if err != nil {
 		return session.Session{}, err
@@ -47,7 +46,7 @@ func verifyWebCaptured(ctx context.Context, conn *cdp.Conn, baseURL string) (ses
 // cookies. The API's answer is authoritative: a session is returned only when
 // it can actually list folders, and its canonical address is used when the API
 // reports one.
-func verifyCaptured(ctx context.Context, conn *cdp.Conn, tokens []string, csrf, mailbox, baseURL string) (session.Session, error) {
+func verifyCaptured(ctx context.Context, conn devtoolsConn, tokens []string, csrf, mailbox, baseURL string) (session.Session, error) {
 	cookies, err := browserCookies(ctx, conn)
 	if err != nil {
 		return session.Session{}, err

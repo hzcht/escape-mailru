@@ -8,24 +8,42 @@ import (
 	"mexporter/internal/cdp"
 )
 
+type targetLister interface {
+	PageTargets(ctx context.Context) ([]cdp.PageTarget, error)
+}
+
 type targetWatcher struct {
-	browser *cdp.Browser
-	auth    *capturedAuth
-	stopCh  chan struct{}
-	done    chan struct{}
-	mu      sync.Mutex
-	seen    map[string]bool
-	conns   []*cdp.Conn
-	closed  bool
+	browser  targetLister
+	dial     func(context.Context, string) (devtoolsConn, error)
+	interval time.Duration
+	auth     *capturedAuth
+	stopCh   chan struct{}
+	done     chan struct{}
+	mu       sync.Mutex
+	seen     map[string]bool
+	conns    []devtoolsConn
+	closed   bool
 }
 
 func startTargetWatcher(browser *cdp.Browser, primaryWS string, auth *capturedAuth) *targetWatcher {
+	dial := func(ctx context.Context, wsURL string) (devtoolsConn, error) {
+		return cdp.Dial(ctx, wsURL)
+	}
+	return newTargetWatcher(browser, primaryWS, auth, dial, 750*time.Millisecond)
+}
+
+func newTargetWatcher(browser targetLister, primaryWS string, auth *capturedAuth, dial func(context.Context, string) (devtoolsConn, error), interval time.Duration) *targetWatcher {
+	if interval <= 0 {
+		interval = 750 * time.Millisecond
+	}
 	w := &targetWatcher{
-		browser: browser,
-		auth:    auth,
-		stopCh:  make(chan struct{}),
-		done:    make(chan struct{}),
-		seen:    map[string]bool{primaryWS: true},
+		browser:  browser,
+		dial:     dial,
+		interval: interval,
+		auth:     auth,
+		stopCh:   make(chan struct{}),
+		done:     make(chan struct{}),
+		seen:     map[string]bool{primaryWS: true},
 	}
 	go w.loop()
 	return w
@@ -33,7 +51,7 @@ func startTargetWatcher(browser *cdp.Browser, primaryWS string, auth *capturedAu
 
 func (w *targetWatcher) loop() {
 	defer close(w.done)
-	ticker := time.NewTicker(750 * time.Millisecond)
+	ticker := time.NewTicker(w.interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -63,7 +81,7 @@ func (w *targetWatcher) attach(target cdp.PageTarget) {
 	w.mu.Unlock()
 
 	dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
-	conn, err := cdp.Dial(dctx, target.WebSocketDebuggerURL)
+	conn, err := w.dial(dctx, target.WebSocketDebuggerURL)
 	dcancel()
 	if err != nil {
 		return
@@ -102,5 +120,3 @@ func (w *targetWatcher) stop() {
 		_ = conn.Close()
 	}
 }
-
-// devtoolsCookie mirrors a Chrome cookie as returned by DevTools.

@@ -33,8 +33,10 @@ __pycache__/
 scripts/migrate_to_imap.cpython-*.pyc
 
 # Local coverage artifacts
+cover
 cover.out
 cover.txt
+*.cov
 
 # Release archives built by scripts/package-release.ps1
 dist/
