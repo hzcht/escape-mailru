@@ -142,6 +142,7 @@ type Service struct {
 	current        atomic.Value // string
 	rateMu         sync.Mutex
 	rateUntil      time.Time
+	limiter        *adaptiveLimiter
 }
 
 // New builds a service. Zero workers/page size fall back to safe defaults.
@@ -177,6 +178,7 @@ func New(api API, j *journal.Journal, opts Options) *Service {
 		logger:  opts.Logger,
 		seen:    map[string]struct{}{},
 		dirs:    map[string]struct{}{},
+		limiter: newAdaptiveLimiter(opts.Workers),
 	}
 	if opts.AccountDir != "" {
 		s.cache = loadThreadCache(opts.AccountDir, opts.Logger)

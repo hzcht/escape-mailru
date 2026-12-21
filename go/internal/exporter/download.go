@@ -31,10 +31,17 @@ func (s *Service) worker(ctx context.Context, j job, res *downloadResult, mu *sy
 	if err := s.waitRateLimit(ctx); err != nil {
 		return
 	}
+	if err := s.limiter.acquire(ctx); err != nil {
+		return
+	}
 	rel, size, sum, err := s.downloadJob(ctx, j)
+	s.limiter.release()
 	if err != nil {
 		var limited *mailapi.RateLimitError
 		if errors.As(err, &limited) {
+			if limit, changed := s.limiter.onRateLimit(); changed {
+				s.logf("rate limited: download concurrency reduced to %d", limit)
+			}
 			s.pauseRateLimit(ctx, limited.RetryAfter)
 		}
 		// Cancellation and auth failures are run-level events, not message
@@ -53,6 +60,9 @@ func (s *Service) worker(ctx context.Context, j job, res *downloadResult, mu *sy
 		s.failed.Add(1)
 		s.logf("FAILED %s: %v", j.messageID, err)
 	} else {
+		if limit, changed := s.limiter.onSuccess(); changed {
+			s.logf("download concurrency restored to %d", limit)
+		}
 		if jerr := s.recordSuccess(ctx, j, rel, size, sum); jerr != nil {
 			fail(fmt.Errorf("%w: %v", ErrJournal, jerr))
 			return
