@@ -21,6 +21,8 @@ type cliFlags struct {
 	pageSize       int
 	delay          time.Duration
 	listOnly       bool
+	status         bool
+	audit          bool
 	dryRun         bool
 	verbose        bool
 	quiet          bool
@@ -128,6 +130,8 @@ func newFlagSet(fl *cliFlags) *flag.FlagSet {
 	fs.IntVar(&fl.pageSize, "page-size", 50, "threads per API page")
 	fs.DurationVar(&fl.delay, "delay", 0, "pause per worker (default: config)")
 	fs.BoolVar(&fl.listOnly, "list", false, "print the folder tree and exit")
+	fs.BoolVar(&fl.status, "status", false, "check the session and API access, print status and exit")
+	fs.BoolVar(&fl.audit, "audit", false, "check that every server message is in the journal and on disk without downloading")
 	fs.BoolVar(&fl.dryRun, "dry-run", false, "enumerate messages without downloading")
 	fs.BoolVar(&fl.verbose, "v", false, "log every downloaded message")
 	fs.BoolVar(&fl.quiet, "q", false, "suppress informational log output (fatal errors are still printed)")

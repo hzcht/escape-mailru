@@ -57,6 +57,9 @@ func run(args []string) int {
 		fmt.Println("mexporter", Version)
 		return exitOK
 	}
+	if fl.status {
+		return runStatus(fl)
+	}
 	if fl.initSession {
 		if err := bootstrapSession(fl); err != nil {
 			return fail(err)
@@ -111,6 +114,9 @@ func run(args []string) int {
 		return fail(err)
 	}
 	applyFlags(&cfg, fl)
+	if fl.audit {
+		return runAudit(ctx, cli, nodes, cfg, sess.Email, fl)
+	}
 	ids, err := chooseFolders(nodes, cfg, fl, sess.Email)
 	if err != nil {
 		if errors.Is(err, tui.ErrCanceled) {
